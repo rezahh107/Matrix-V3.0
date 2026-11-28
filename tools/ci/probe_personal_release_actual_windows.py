@@ -14,7 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from tools.ci.qualify_uv_source import validate_version_identity
@@ -178,6 +178,25 @@ def main() -> None:
 
 
 
+
+@contextmanager
+def _record_two_version_evidence(evidence: dict[str, object], report_dir: Path):
+    """Write a final verdict only after all enclosed work, including cleanup."""
+    try:
+        yield
+    except Exception as exc:
+        evidence["conclusion"] = "FAIL"
+        evidence["failure"] = {"type": type(exc).__name__, "detail": str(exc)[-600:]}
+        raise
+    else:
+        evidence["conclusion"] = "PASS"
+    finally:
+        (report_dir / "two-version-upgrade.json").write_text(
+            json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+
 def qualify_published_two_version_upgrade() -> None:
     """Actual published v0.1.0 -> candidate Git+uv/Qt upgrade on disposable Windows."""
     import shutil
@@ -238,7 +257,7 @@ def qualify_published_two_version_upgrade() -> None:
         return {"integrity": integrity, "foreign_keys": refs, "schema": schema,
                 "runs": runs, "metrics": metrics}
 
-    try:
+    with _record_two_version_evidence(evidence, report_dir):
         with tempfile.TemporaryDirectory(prefix="matrix-d4-two-version-") as tmp:
             base = Path(tmp)
             remote, seed, client = (base / n for n in ("remote.git", "seed", "client"))
@@ -494,16 +513,7 @@ assert ini.value('ci/d4-two-version') == 'preserved'
             passed("N8", "old code selection succeeds; incompatible copied schema is still incompatible")
             passed("ROLLBACK", "old code reselected; data restoration not implied or performed")
 
-            evidence["conclusion"] = "PASS"
-            print("PUBLISHED TWO-VERSION WINDOWS UPGRADE PASS", old_commit, expected)
-    except Exception as exc:
-        evidence["failure"] = {"type": type(exc).__name__, "detail": str(exc)[-600:]}
-        raise
-    finally:
-        (report_dir / "two-version-upgrade.json").write_text(
-            json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+    print("PUBLISHED TWO-VERSION WINDOWS UPGRADE PASS", old_commit, expected)
 
 if __name__ == "__main__":
     sys.exit(main())
