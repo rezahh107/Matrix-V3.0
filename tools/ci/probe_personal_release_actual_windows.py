@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -197,6 +198,123 @@ def _record_two_version_evidence(evidence: dict[str, object], report_dir: Path):
         )
 
 
+
+# This contract belongs only to the v0.2.0 two-version scenario.
+_V020_CASE_ORACLES = {
+    "BASELINE": "real old tag/commit, status, worktree and app.main start",
+    "PERSISTED_BASELINE": "v0.1.0 real schema, run + FK metric, JSON, native and INI settings",
+    "N1": "dirty checkout refused; active tag/data and tracked mutation preserved",
+    "N2": "three separately verified tag rejection causes, active state and synthetic data preserved",
+    "N3": "tag/source mismatch and independently injected root uv.lock mismatch refused",
+    "N4": "actual uv sync failed offline; previous active release preserved",
+    "N5": "independent backup-destination failure safely refused",
+    "N6": "independent invalid SQLite refused without deleting source",
+    "UPGRADE": "real Git+uv activation, distinct candidate worktree and two app.main launches",
+    "PERSISTENCE": "SQLite integrity/FK/rows, JSON, INI, native Windows QSettings, external hash",
+    "WORKTREES": "old source worktree retained with exact released commit",
+    "RECOVERY": "SQLite preactivation backup restored into separate synthetic copy",
+    "N7": "intentional record mutation detected; candidate DB unchanged",
+    "N8": "old code selection succeeds; incompatible copied schema is still incompatible",
+    "ROLLBACK": "old code reselected; data restoration not implied or performed",
+}
+_N2_REJECTIONS = {
+    "malformed": ("bad-version", "Select an explicit approved tag shaped vMAJOR.MINOR.PATCH"),
+    "missing": ("v9.9.9", "Command failed: git fetch"),
+    "lightweight": ("v0.9.0", "Only annotated, immutable release tags are supported"),
+}
+
+
+def _register_v020_case(evidence: dict[str, object], case: str,
+                       record: dict[str, object]) -> None:
+    cases = evidence.get("cases")
+    if not isinstance(cases, dict):
+        raise AssertionError("Invalid case collection")
+    if case not in _V020_CASE_ORACLES:
+        raise AssertionError(f"Unknown required case: {case}")
+    if case in cases:
+        raise AssertionError(f"Duplicate required case: {case}")
+    cases[case] = record
+
+
+def _validate_n2_variants(variants: object) -> None:
+    if not isinstance(variants, dict) or set(variants) != set(_N2_REJECTIONS):
+        raise AssertionError("Incomplete N2 rejection witnesses")
+    for variant, (tag, message) in _N2_REJECTIONS.items():
+        witness = variants[variant]
+        if (not isinstance(witness, dict) or witness.get("tag") != tag
+                or not isinstance(witness.get("exit_code"), int)
+                or isinstance(witness["exit_code"], bool) or witness["exit_code"] != 1
+                or witness.get("rejection") != message
+                or witness.get("fixture_verified") is not True
+                or witness.get("active_state_unchanged") is not True
+                or witness.get("persisted_data_unchanged") is not True):
+            raise AssertionError(f"Invalid N2 {variant} witness")
+        if variant == "missing" and (
+            witness.get("git_error") != f"couldn't find remote ref refs/tags/{tag}"
+            or not isinstance(witness.get("git_exit_code"), int)
+            or isinstance(witness["git_exit_code"], bool) or witness["git_exit_code"] == 0
+        ):
+            raise AssertionError("Missing-tag witness lacks specific Git rejection")
+
+
+def _validate_v020_evidence(evidence: dict[str, object]) -> None:
+    cases = evidence.get("cases")
+    if not isinstance(cases, dict) or set(cases) != set(_V020_CASE_ORACLES):
+        raise AssertionError("Required case membership differs from the exact v0.2.0 set")
+    for case, oracle in _V020_CASE_ORACLES.items():
+        record = cases[case]
+        # Case-specific descriptions are admitted only after the producer's actual assertions.
+        if (not isinstance(record, dict) or record.get("status") != "PASS"
+                or record.get("oracle") != oracle):
+            raise AssertionError(f"Invalid required case evidence: {case}")
+    _validate_n2_variants(evidence.get("n2_variants"))
+
+
+@contextmanager
+def _record_v020_qualification(evidence: dict[str, object], report_dir: Path) -> Iterator[None]:
+    """Validate this scenario after enclosed cleanup, before the general reporter passes."""
+    with _record_two_version_evidence(evidence, report_dir):
+        yield
+        _validate_v020_evidence(evidence)
+
+
+def _missing_tag_git_exit(events: list[dict[str, object]], tag: str) -> int:
+    """Attribute the absent-ref diagnostic to the exact Git fetch, not another process."""
+    ref = f"refs/tags/{tag}"
+    argv = ["fetch", "--no-tags", "origin", f"{ref}:{ref}"]
+    starts = []
+    for event in events:
+        command = event.get("argv")
+        if (event.get("event") == "start" and isinstance(command, list)
+                and command[1:] == argv and isinstance(command[0], str)
+                and command[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+                in {"git", "git.exe"}):
+            starts.append(event)
+    if len(starts) != 1 or not isinstance(starts[0].get("sid"), str) or not starts[0]["sid"]:
+        raise AssertionError("Missing-tag rejection lacks the exact Git fetch witness")
+    process = [event for event in events if event.get("sid") == starts[0]["sid"]]
+    errors = [event.get("msg") for event in process if event.get("event") == "error"]
+    exits = [event.get("code") for event in process if event.get("event") == "exit"]
+    if (errors != [f"couldn't find remote ref {ref}"] or len(exits) != 1
+            or not isinstance(exits[0], int) or isinstance(exits[0], bool) or exits[0] == 0):
+        raise AssertionError("Missing-tag rejection was not attributable to the absent ref")
+    return exits[0]
+
+
+def _n2_rejection_witness(variant: str, result: subprocess.CompletedProcess[str], *,
+                          events: list[dict[str, object]] | None = None) -> dict[str, object]:
+    tag, message = _N2_REJECTIONS[variant]
+    failures = [line for line in result.stderr.splitlines()
+                if line.startswith("PERSONAL RELEASE FAILED:")]
+    if result.returncode != 1 or failures != [f"PERSONAL RELEASE FAILED: {message}"]:
+        raise AssertionError(f"N2 {variant}: incorrect rejection cause or exit code")
+    witness: dict[str, object] = {"tag": tag, "exit_code": result.returncode, "rejection": message}
+    if variant == "missing":
+        witness["git_exit_code"] = _missing_tag_git_exit(events or [], tag)
+        witness["git_error"] = f"couldn't find remote ref refs/tags/{tag}"
+    return witness
+
+
 def qualify_published_two_version_upgrade() -> None:
     """Actual published v0.1.0 -> candidate Git+uv/Qt upgrade on disposable Windows."""
     import shutil
@@ -234,10 +352,10 @@ def qualify_published_two_version_upgrade() -> None:
     report_dir = Path(os.environ["MATRIX_UPGRADE_EVIDENCE_DIR"])
     report_dir.mkdir(parents=True, exist_ok=True)
 
-    def passed(case: str, note: str) -> None:
-        cases = evidence["cases"]
-        assert isinstance(cases, dict)
-        cases[case] = {"status": "PASS", "oracle": note}
+    def passed(case: str) -> None:
+        _register_v020_case(evidence, case, {
+            "status": "PASS", "oracle": _V020_CASE_ORACLES.get(case),
+        })
 
     def semantic(path: Path) -> dict[str, object]:
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
@@ -258,7 +376,7 @@ def qualify_published_two_version_upgrade() -> None:
                 "runs": runs, "metrics": metrics}
 
     # The outer report context must see errors from temporary-directory cleanup.
-    with _record_two_version_evidence(evidence, report_dir):  # noqa: SIM117
+    with _record_v020_qualification(evidence, report_dir):  # noqa: SIM117
         with tempfile.TemporaryDirectory(prefix="matrix-d4-two-version-") as tmp:
             base = Path(tmp)
             remote, seed, client = (base / n for n in ("remote.git", "seed", "client"))
@@ -326,7 +444,7 @@ def qualify_published_two_version_upgrade() -> None:
             assert previous_state["previous"] is None
             old_dir = worktree(old_tag, old_commit)
             personal("start")
-            passed("BASELINE", "real old tag/commit, status, worktree and app.main start")
+            passed("BASELINE")
 
             # Create real v0.1.0 LocalDatabase schema and FK-linked records.
             seed_script = """
@@ -359,7 +477,24 @@ assert ini.status() == QSettings.Status.NoError
             assert baseline["schema"] == 13
             assert baseline["runs"] == [("d4-upgrade-synthetic", "success")]
             assert baseline["metrics"] == [("D4.synthetic", 1.0)]
-            passed("PERSISTED_BASELINE", "v0.1.0 real schema, run + FK metric, JSON, native and INI settings")
+            passed("PERSISTED_BASELINE")
+
+            def assert_persisted(worktree_path: Path) -> None:
+                assert semantic(db_path) == baseline
+                assert json.loads(json_file.read_text(encoding="utf-8")) == {
+                    "d4_user_setting": "preserved",
+                }
+                python_in(worktree_path, """
+import os
+from PySide6.QtCore import QSettings
+native = QSettings('YourOrganization', 'MentorAllocation')
+native.sync()
+assert native.value('ci/d4-two-version') == 'preserved'
+ini = QSettings(os.environ['MATRIX_TEST_INI'], QSettings.Format.IniFormat)
+ini.sync()
+assert ini.value('ci/d4-two-version') == 'preserved'
+""")
+                assert external_sha == checksum(external)
 
             # N1: a dirty controller checkout cannot update or clean private state.
             readme = client / "README.md"
@@ -370,15 +505,66 @@ assert ini.status() == QSettings.Status.NoError
             assert semantic(db_path) == baseline
             readme.write_bytes(original_readme)
             assert git(client, "status", "--porcelain=v1") == ""
-            passed("N1", "dirty checkout refused; active tag/data and tracked mutation preserved")
+            passed("N1")
 
-            # N2 + N3: invalid, missing, lightweight and wrongly-versioned annotated tags.
-            personal("activate", "bad-version", ok=False)
-            personal("activate", "v9.9.9", ok=False)
+            # N2: each rejection is attributed to its own verified disposable fixture.
+            variants: dict[str, object] = {}
+            evidence["n2_variants"] = variants
+            candidate_ref = f"refs/tags/{candidate_tag}"
+            candidate_oid = git(seed, "rev-parse", candidate_ref)
+
+            def assert_remote_healthy() -> None:
+                assert git(client, "status", "--porcelain=v1") == ""
+                remote_ref = run(["git", "ls-remote", "--refs", "origin", candidate_ref],
+                                 cwd=client, env=env).stdout.strip()
+                assert remote_ref == f"{candidate_oid}\t{candidate_ref}"
+
+            def assert_absent_tag() -> None:
+                ref = "refs/tags/v9.9.9"
+                absence = run(["git", "ls-remote", "--exit-code", "--refs", "origin", ref],
+                              cwd=client, env=env, ok=False)
+                assert absence.returncode == 2 and not absence.stdout.strip()
+                assert git(client, "tag", "--list", "v9.9.9") == ""
+
+            def record_n2(variant: str, witness: dict[str, object]) -> None:
+                assert_remote_healthy()
+                assert state() == previous_state
+                assert_persisted(old_dir)
+                variants[variant] = witness | {"fixture_verified": True,
+                                               "active_state_unchanged": True,
+                                               "persisted_data_unchanged": True}
+
+            assert_remote_healthy()
+            assert TAG_PATTERN.fullmatch("bad-version") is None
+            record_n2("malformed", _n2_rejection_witness(
+                "malformed", personal("activate", "bad-version", ok=False)))
+
+            assert_absent_tag()
+            trace = base / "missing-tag-trace.jsonl"
+            missing = personal("activate", "v9.9.9", ok=False, settings={
+                "GIT_TRACE2_EVENT": str(trace), "LC_ALL": "C",
+            })
+            # Trace2 is confined to the disposable fixture; persist only sanitized evidence.
+            events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+            assert_absent_tag()
+            record_n2("missing", _n2_rejection_witness("missing", missing, events=events))
+
+            light_ref = "refs/tags/v0.9.0"
             git(seed, "tag", "v0.9.0")
-            git(seed, "push", "origin", "refs/tags/v0.9.0")
-            personal("activate", "v0.9.0", ok=False)
-            passed("N2", "missing, malformed and lightweight tags refused")
+            assert git(seed, "cat-file", "-t", light_ref) == "commit"
+            light_oid = git(seed, "rev-parse", light_ref)
+            assert light_oid == expected
+            git(seed, "push", "origin", light_ref)
+            light_remote = run(["git", "ls-remote", "--refs", "origin", light_ref],
+                               cwd=client, env=env).stdout.strip()
+            assert light_remote == f"{light_oid}\t{light_ref}"
+            lightweight = personal("activate", "v0.9.0", ok=False)
+            assert git(client, "cat-file", "-t", light_ref) == "commit"
+            assert git(client, "rev-parse", light_ref) == light_oid
+            record_n2("lightweight", _n2_rejection_witness("lightweight", lightweight))
+            passed("N2")
+
+            # N3: wrongly-versioned annotated tags.
             git(seed, "tag", "-a", "v0.2.1", "-m", "DISPOSABLE MISMATCH")
             git(seed, "push", "origin", "refs/tags/v0.2.1")
             personal("activate", "v0.2.1", ok=False)
@@ -397,7 +583,7 @@ assert ini.status() == QSettings.Status.NoError
             bad_lock = personal("activate", "v0.2.2", ok=False)
             assert "uv.lock" in bad_lock.stderr
             assert state() == previous_state
-            passed("N3", "tag/source mismatch and independently injected root uv.lock mismatch refused")
+            passed("N3")
 
             # N4: genuine uv sync rejection under an empty offline dependency cache.
             offline = personal("activate", candidate_tag, ok=False, settings={
@@ -407,7 +593,7 @@ assert ini.status() == QSettings.Status.NoError
                 "offline failure was not attributable to the uv sync step"
             )
             assert state() == previous_state
-            passed("N4", "actual uv sync failed offline; previous active release preserved")
+            passed("N4")
 
             # N5: independently obstruct the backup destination, with valid SQLite.
             backup_dir = client / ".matrix-personal" / "backups"
@@ -423,7 +609,7 @@ assert ini.status() == QSettings.Status.NoError
                 if backup_dir.is_file():
                     backup_dir.unlink()  # The disposable obstruction only.
                 backup_hold.rename(backup_dir)
-            passed("N5", "independent backup-destination failure safely refused")
+            passed("N5")
 
             # N6: genuine corrupt SQLite causes online backup failure.
             bad = years / "broken.sqlite"
@@ -435,7 +621,7 @@ assert ini.status() == QSettings.Status.NoError
                 assert state() == previous_state and semantic(db_path) == baseline
             finally:
                 bad.unlink()  # Synthetic test file only, never real user data.
-            passed("N6", "independent invalid SQLite refused without deleting source")
+            passed("N6")
 
             personal("activate", candidate_tag)
             upgraded = state()
@@ -450,24 +636,10 @@ assert ini.status() == QSettings.Status.NoError
             assert git(client, "rev-parse", f"refs/tags/{candidate_tag}^{{commit}}") == expected
             personal("start")
             personal("start")  # Real second start: persisted state must survive restart.
-            assert semantic(db_path) == baseline
-            assert json.loads(json_file.read_text(encoding="utf-8")) == {
-                "d4_user_setting": "preserved",
-            }
-            python_in(new_dir, """
-import os
-from PySide6.QtCore import QSettings
-native = QSettings('YourOrganization', 'MentorAllocation')
-native.sync()
-assert native.value('ci/d4-two-version') == 'preserved'
-ini = QSettings(os.environ['MATRIX_TEST_INI'], QSettings.Format.IniFormat)
-ini.sync()
-assert ini.value('ci/d4-two-version') == 'preserved'
-""")
-            assert external_sha == checksum(external)
-            passed("UPGRADE", "real Git+uv activation, distinct candidate worktree and two app.main launches")
-            passed("PERSISTENCE", "SQLite integrity/FK/rows, JSON, INI, native Windows QSettings, external hash")
-            passed("WORKTREES", "old source worktree retained with exact released commit")
+            assert_persisted(new_dir)
+            passed("UPGRADE")
+            passed("PERSISTENCE")
+            passed("WORKTREES")
 
             # A fresh copy of the real pre-activation backup can be recovered, separately.
             backups = sorted((client / ".matrix-personal" / "backups").iterdir())
@@ -480,7 +652,7 @@ assert ini.value('ci/d4-two-version') == 'preserved'
             ):
                 source.backup(dest)
             assert semantic(restore_copy) == baseline
-            passed("RECOVERY", "SQLite preactivation backup restored into separate synthetic copy")
+            passed("RECOVERY")
 
             # N7: the semantic oracle actually catches relationship/data changes.
             modified_copy = base / "modified-copy.sqlite"
@@ -490,7 +662,7 @@ assert ini.value('ci/d4-two-version') == 'preserved'
                 db.commit()
             assert semantic(modified_copy) != baseline
             assert semantic(db_path) == baseline
-            passed("N7", "intentional record mutation detected; candidate DB unchanged")
+            passed("N7")
 
             # N8: code rollback does not repair deliberately incompatible schema state.
             incompatible = base / "incompatible-copy.sqlite"
@@ -511,8 +683,8 @@ assert ini.value('ci/d4-two-version') == 'preserved'
             assert rolled["current"] == previous_state["current"]
             assert rolled["previous"] is None
             assert semantic(db_path) == baseline
-            passed("N8", "old code selection succeeds; incompatible copied schema is still incompatible")
-            passed("ROLLBACK", "old code reselected; data restoration not implied or performed")
+            passed("N8")
+            passed("ROLLBACK")
 
     print("PUBLISHED TWO-VERSION WINDOWS UPGRADE PASS", old_commit, expected)
 

@@ -185,7 +185,7 @@ jobs:
       - name: Focused Linux source and no-clobber regressions
         env:
           PYTHONPATH: ${{ github.workspace }}
-        run: uvx --from pytest==9.1.1 pytest -q --confcutdir=tests/unit tests/unit/test_uv_source_release.py tests/unit/test_personal_release.py tests/unit/test_github_release.py tests/unit/test_github_release_lifecycle.py
+        run: uvx --from pytest==9.1.1 pytest -v -ra --confcutdir=tests/unit tests/unit/test_uv_source_release.py tests/unit/test_personal_release.py tests/unit/test_github_release.py tests/unit/test_github_release_lifecycle.py tests/unit/test_personal_release_actual_probe_reporting.py tests/unit/test_candidate_release_documentation.py
       - name: Read-only hosted GitHub ZIP/TAR source eligibility and exact-byte check
         shell: bash
         env:
@@ -233,6 +233,14 @@ jobs:
           print("ACTUAL_RELEASE_PREPARE_AUDIT_ONLY_SUCCESS", metadata["tag"],
                 metadata["source_sha"])
           PY
+      - name: Upload audit-only release notes and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-release-audit-evidence
+          path: |
+            ${{ runner.temp }}/matrix-release-audit/release-notes.md
+            ${{ runner.temp }}/matrix-release-audit/release-provenance.json
+          if-no-files-found: error
       - name: Upload reviewable candidate (not a release)
         uses: actions/upload-artifact@v4
         with:

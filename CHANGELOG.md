@@ -48,13 +48,11 @@ Application package version is sourced from `pyproject.toml`. Historical entries
 
 ## [0.2.0] - 2026-11-13
 
-> Candidate for review and Windows two-version qualification. Release publication requires a separate Owner decision.
-
 - Incorporates the merged optional-Roster presence control (PR #57) without adding freshness requirements or changing allocation semantics.
 - Retains the year-scoped prior-year Roster file reference when its local identity is unchanged; changed, missing or inaccessible references require operator attention (PR #58).
 - Incorporates SQLite reference-readiness and GroupCode observation fixes (PR #59), plus the connected native Windows operator journey test coverage (PR #60).
 - Aligns the personal-release and GUI operator guidance with the published v0.1.0 baseline and implemented Roster restoration behavior.
-- Adds candidate-specific, authentic published-v0.1.0 to candidate Git+uv upgrade, synthetic persistence and recovery qualification. Passing the new Windows checks is required evidence, not assumed by these notes.
+- Adds disposable Windows Git+uv qualification from the published v0.1.0 baseline to v0.2.0 source, including synthetic persistence and recovery checks.
 - Keeps the existing Git+uv controller, separate worktrees, and bounded code rollback; Registry, external Profiles, and database-schema downgrades are not automatically restored.
 
 ## [0.1.0] - 2026-11-07
