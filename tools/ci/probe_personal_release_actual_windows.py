@@ -257,7 +257,8 @@ def qualify_published_two_version_upgrade() -> None:
         return {"integrity": integrity, "foreign_keys": refs, "schema": schema,
                 "runs": runs, "metrics": metrics}
 
-    with _record_two_version_evidence(evidence, report_dir):
+    # The outer report context must see errors from temporary-directory cleanup.
+    with _record_two_version_evidence(evidence, report_dir):  # noqa: SIM117
         with tempfile.TemporaryDirectory(prefix="matrix-d4-two-version-") as tmp:
             base = Path(tmp)
             remote, seed, client = (base / n for n in ("remote.git", "seed", "client"))

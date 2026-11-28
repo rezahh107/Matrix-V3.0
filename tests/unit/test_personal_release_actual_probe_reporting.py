@@ -23,10 +23,9 @@ class _TemporaryWork:
 
 def test_success_is_recorded_after_cleanup(tmp_path, capsys):
     evidence = {"conclusion": "FAIL", "cases": {}}
-    with _record_two_version_evidence(evidence, tmp_path):
-        with _TemporaryWork():
-            evidence["cases"]["ROLLBACK"] = {"status": "PASS"}
-            assert evidence["conclusion"] == "FAIL"
+    with _record_two_version_evidence(evidence, tmp_path), _TemporaryWork():
+        evidence["cases"]["ROLLBACK"] = {"status": "PASS"}
+        assert evidence["conclusion"] == "FAIL"
     saved = json.loads((tmp_path / "two-version-upgrade.json").read_text(encoding="utf-8"))
     assert saved == {"conclusion": "PASS", "cases": {"ROLLBACK": {"status": "PASS"}}}
     assert "failure" not in saved
@@ -35,10 +34,12 @@ def test_success_is_recorded_after_cleanup(tmp_path, capsys):
 
 def test_cleanup_failure_does_not_record_success(tmp_path):
     evidence = {"conclusion": "FAIL", "cases": {}}
-    with pytest.raises(PermissionError, match="injected cleanup failure"):
-        with _record_two_version_evidence(evidence, tmp_path):
-            with _TemporaryWork(fail_on_exit=True):
-                evidence["cases"]["ROLLBACK"] = {"status": "PASS"}
+    with (
+        pytest.raises(PermissionError, match="injected cleanup failure"),
+        _record_two_version_evidence(evidence, tmp_path),
+        _TemporaryWork(fail_on_exit=True),
+    ):
+        evidence["cases"]["ROLLBACK"] = {"status": "PASS"}
     saved = json.loads((tmp_path / "two-version-upgrade.json").read_text(encoding="utf-8"))
     assert saved["conclusion"] == "FAIL"
     assert saved["failure"]["type"] == "PermissionError"
@@ -47,10 +48,12 @@ def test_cleanup_failure_does_not_record_success(tmp_path):
 
 def test_operation_failure_reports_fail_and_reraises(tmp_path):
     evidence = {"conclusion": "FAIL", "cases": {}}
-    with pytest.raises(ValueError, match="injected operation failure"):
-        with _record_two_version_evidence(evidence, tmp_path):
-            with _TemporaryWork():
-                raise ValueError("injected operation failure")
+    with (
+        pytest.raises(ValueError, match="injected operation failure"),
+        _record_two_version_evidence(evidence, tmp_path),
+        _TemporaryWork(),
+    ):
+        raise ValueError("injected operation failure")
     saved = json.loads((tmp_path / "two-version-upgrade.json").read_text(encoding="utf-8"))
     assert saved["conclusion"] == "FAIL"
     assert saved["failure"]["type"] == "ValueError"
