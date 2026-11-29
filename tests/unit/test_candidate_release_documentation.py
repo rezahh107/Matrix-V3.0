@@ -1,5 +1,6 @@
 """Regression controls for the v0.2.0 documentation and actual release-note consumer."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -12,16 +13,46 @@ TRANSIENT = "Candidate for review and Windows two-version qualification. Release
 
 
 def _assert_readme(text: str) -> None:
-    assert "version=0.1.0" not in text
+    assert not re.search(r"\bversion\s*=\s*v?\d+\.\d+\.\d+", text)
     assert "هدف آماده‌شدهٔ اولین Release شخصی" not in text
     assert "هدف نسخهٔ نخست شخصی" not in text
     assert "اولین هدف انتشار شخصی" not in text
     assert "`v0.1.0` در ۲۰۲۶-۱۱-۰۷ منتشر شده است" in text
-    assert "`v0.2.0` در این بازبینی فقط کاندیداست" in text
+    _assert_lifecycle(text)
     assert "`project.version`" in text and "`version=X.Y.Z`" in text
     assert "SHA" in text and "`main`" in text
     assert "uv sync --locked" in text and "uv run --locked python -m app.main" in text
     assert "Matrix-Personal.cmd" in text
+
+
+def _assert_lifecycle(text: str) -> None:
+    assert "Tag/Release رسمی GitHub" in text
+    assert "SHA دقیق سورس" in text and "تأیید Owner" in text
+    for transient in ("در این بازبینی فقط کاندیداست", "در این بازبینی نسخهٔ کاندیدای منتشرنشده است",
+                      "فعلاً فقط کاندیداست", "هنوز تگ رسمی ندارد"):
+        assert transient not in text
+    assert "روی رایانهٔ واقعی" in text
+
+
+def test_v020_012_operator_guide_lifecycle() -> None:
+    guide = (ROOT / "docs/PERSONAL_RELEASE_GIT_UV.fa.md").read_text(encoding="utf-8")
+    _assert_lifecycle(guide)
+    assert "احراز نشده است، فرمان فعال‌سازی را روی رایانهٔ واقعی اجرا نکنید" in guide
+    assert "متادیتای سورس به‌تنهایی اثبات انتشار نیست" in guide
+
+
+@pytest.mark.parametrize("old", ["در این بازبینی فقط کاندیداست", "در این بازبینی نسخهٔ کاندیدای منتشرنشده است",
+                                  "فعلاً فقط کاندیداست", "هنوز تگ رسمی ندارد"])
+def test_v020_012_rejects_stale_publication_claim(old: str) -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    with pytest.raises(AssertionError):
+        _assert_lifecycle(readme + f"\n`v0.2.0` {old}")
+
+
+def test_v020_015_coexisting_incorrect_actionable_version_rejected() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    with pytest.raises(AssertionError):
+        _assert_readme(readme + "\nRun with version=0.9.9")
 
 
 def _assert_notes(text: str) -> None:

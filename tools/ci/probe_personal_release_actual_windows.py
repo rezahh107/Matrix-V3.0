@@ -14,10 +14,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from tools.ci import personal_v020_witnesses as witness
 from tools.ci.qualify_uv_source import validate_version_identity
 from tools.personal_release import TAG_PATTERN
 
@@ -268,6 +270,8 @@ def _validate_v020_evidence(evidence: dict[str, object]) -> None:
                 or record.get("oracle") != oracle):
             raise AssertionError(f"Invalid required case evidence: {case}")
     _validate_n2_variants(evidence.get("n2_variants"))
+    for case in cases:
+        witness.validate_case_witness(case, evidence)
 
 
 @contextmanager
@@ -353,6 +357,7 @@ def qualify_published_two_version_upgrade() -> None:
     report_dir.mkdir(parents=True, exist_ok=True)
 
     def passed(case: str) -> None:
+        witness.validate_case_witness(case, evidence)
         _register_v020_case(evidence, case, {
             "status": "PASS", "oracle": _V020_CASE_ORACLES.get(case),
         })
@@ -398,6 +403,7 @@ def qualify_published_two_version_upgrade() -> None:
             years = home / ".smart_alloc" / "years"
             years.mkdir(parents=True)
             db_path = years / "smart_alloc_1405.sqlite"
+            active_db = years / "smart_alloc_current.sqlite"
             json_file = home / ".smart_alloc" / "user_settings.json"
             ini_file = base / "synthetic-preferences.ini"
             external = base / "external-profile-synthetic.xlsx"
@@ -436,6 +442,21 @@ def qualify_published_two_version_upgrade() -> None:
                 assert git(loc, "rev-parse", "HEAD") == sha
                 return loc
 
+            observer_dir = base / "consumer-observer"
+            observer_dir.mkdir()
+            (observer_dir / "sitecustomize.py").write_text(witness.OBSERVER, encoding="utf-8")
+            consumers: dict[str, object] = {}
+            evidence["consumers"] = consumers
+            causal: dict[str, object] = {}
+            evidence["causal_witnesses"] = causal
+
+            def start_observed(stage: str, directory: Path, release_version: str) -> None:
+                report = base / f"consumer-{stage}.json"
+                assert not report.exists()
+                personal("start", settings={"PYTHONPATH": str(observer_dir),
+                    "MATRIX_TEST_CONSUMER_REPORT": str(report)})
+                consumers[stage] = witness.consume(report, directory, active_db, release_version)
+
             old_activation = personal("activate", old_tag)
             assert f"ACTIVE {old_tag} {old_commit}" in old_activation.stdout
             previous_state = state()
@@ -443,8 +464,7 @@ def qualify_published_two_version_upgrade() -> None:
             assert previous_state["current"]["tag"] == old_tag
             assert previous_state["previous"] is None
             old_dir = worktree(old_tag, old_commit)
-            personal("start")
-            passed("BASELINE")
+            # Seed both the current GUI DB and retained annual DB before observed startup.
 
             # Create real v0.1.0 LocalDatabase schema and FK-linked records.
             seed_script = """
@@ -459,7 +479,7 @@ now = datetime.now(UTC)
 rec = RunRecord('d4-upgrade-synthetic', now, now, 'synthetic', 'synthetic',
     'allocate', None, None, '{}', '{}', 1, 1, 0, None, None, 'success', None)
 id_ = db.insert_run(rec)
-db.insert_run_metrics([RunMetricRow(id_, 'D4.synthetic', 1.0)])
+db.insert_run_metrics([RunMetricRow(id_, 'D4.synthetic', float(os.environ.get("MATRIX_TEST_METRIC", "1")))])
 db.close_all_connections()
 native = QSettings('YourOrganization', 'MentorAllocation')
 native.setValue('ci/d4-two-version', 'preserved')
@@ -471,19 +491,33 @@ ini.sync()
 assert ini.status() == QSettings.Status.NoError
 """
             python_in(old_dir, seed_script)
-            json_file.write_text('{"d4_user_setting":"preserved"}\n', encoding="utf-8")
+            # Same published LocalDatabase API, independently distinguish current DB data.
+            run(["uv", "run", "--no-sync", "--locked", "python", "-c", seed_script],
+                cwd=old_dir, env=env | {"MATRIX_TEST_DB": str(active_db), "MATRIX_TEST_METRIC": "2"})
+            python_in(old_dir, """
+from app.infra.config_flags import UserSettings, save_user_settings
+assert UserSettings().enable_history_metrics is False
+save_user_settings(UserSettings(enable_history_metrics=True))
+""")
+            expected_settings = json.loads(json_file.read_text(encoding="utf-8"))
+            assert expected_settings["enable_history_metrics"] is True
+            expected_settings["d4_user_setting"] = "preserved"
+            json_file.write_text(json.dumps(expected_settings), encoding="utf-8")
             baseline = semantic(db_path)
             assert baseline["integrity"] == "ok" and baseline["foreign_keys"] == []
             assert baseline["schema"] == 13
             assert baseline["runs"] == [("d4-upgrade-synthetic", "success")]
             assert baseline["metrics"] == [("D4.synthetic", 1.0)]
+            active_baseline = semantic(active_db)
+            assert active_baseline == baseline | {"metrics": [("D4.synthetic", 2.0)]}
+            start_observed("baseline", old_dir, "0.1.0")
+            passed("BASELINE")
+            witness.validate_persistence(semantic, {db_path: baseline, active_db: active_baseline})
             passed("PERSISTED_BASELINE")
 
             def assert_persisted(worktree_path: Path) -> None:
-                assert semantic(db_path) == baseline
-                assert json.loads(json_file.read_text(encoding="utf-8")) == {
-                    "d4_user_setting": "preserved",
-                }
+                witness.validate_persistence(semantic, {db_path: baseline, active_db: active_baseline})
+                assert json.loads(json_file.read_text(encoding="utf-8")) == expected_settings
                 python_in(worktree_path, """
 import os
 from PySide6.QtCore import QSettings
@@ -496,13 +530,27 @@ assert ini.value('ci/d4-two-version') == 'preserved'
 """)
                 assert external_sha == checksum(external)
 
+            def record_cause(variant: str, response: subprocess.CompletedProcess[str],
+                             cause: str, facts: dict[str, object], *,
+                             prior: dict = previous_state, directory: Path = old_dir) -> None:
+                assert state() == prior
+                assert_persisted(directory)
+                causal[variant] = {"cause": cause, "exit_code": response.returncode,
+                    "active_state_unchanged": True, "persisted_data_unchanged": True, **facts}
+
             # N1: a dirty controller checkout cannot update or clean private state.
             readme = client / "README.md"
             original_readme = readme.read_bytes()
             readme.write_bytes(original_readme + b"\nCI-DIRTY")
-            personal("activate", candidate_tag, ok=False)
-            assert state() == previous_state and readme.read_bytes().endswith(b"CI-DIRTY")
-            assert semantic(db_path) == baseline
+            dirty_status = git(client, "status", "--porcelain=v1", "--untracked-files=all")
+            assert dirty_status.strip() == "M README.md"
+            dirty_sha = checksum(readme)
+            dirty = personal("activate", candidate_tag, ok=False)
+            witness.rejection(dirty, f"Local edits/untracked files in {client}; move or back them up first")
+            assert checksum(readme) == dirty_sha
+            assert git(client, "status", "--porcelain=v1", "--untracked-files=all") == dirty_status
+            record_cause("N1", dirty, "dirty checkout", {"dirty_status": dirty_status.strip(),
+                "local_edit_sha256": dirty_sha})
             readme.write_bytes(original_readme)
             assert git(client, "status", "--porcelain=v1") == ""
             passed("N1")
@@ -567,7 +615,13 @@ assert ini.value('ci/d4-two-version') == 'preserved'
             # N3: wrongly-versioned annotated tags.
             git(seed, "tag", "-a", "v0.2.1", "-m", "DISPOSABLE MISMATCH")
             git(seed, "push", "origin", "refs/tags/v0.2.1")
-            personal("activate", "v0.2.1", ok=False)
+            assert git(seed, "cat-file", "-t", "refs/tags/v0.2.1") == "tag"
+            assert git(seed, "rev-parse", "refs/tags/v0.2.1^{commit}") == expected
+            assert tomllib.loads((seed / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] == version
+            mismatch = personal("activate", "v0.2.1", ok=False)
+            cause = witness.rejection(mismatch, "Requested release version differs from package version")
+            record_cause("N3-tag", mismatch, cause, {"tag": "v0.2.1", "source_version": version,
+                "source_sha": expected})
             # Independent root lock inconsistency on a synthetic local-only tag.
             pyproject = seed / "pyproject.toml"
             project_text = pyproject.read_text(encoding="utf-8")
@@ -580,31 +634,44 @@ assert ini.value('ci/d4-two-version') == 'preserved'
             git(seed, "commit", "-m", "DISPOSABLE mismatched version-lock fixture")
             git(seed, "tag", "-a", "v0.2.2", "-m", "DISPOSABLE BAD LOCK")
             git(seed, "push", "origin", "refs/tags/v0.2.2")
+            assert git(seed, "cat-file", "-t", "refs/tags/v0.2.2") == "tag"
+            lock_sha = git(seed, "rev-parse", "refs/tags/v0.2.2^{commit}")
+            assert lock_sha != expected and checksum(seed / "uv.lock") == checksum(root / "uv.lock")
+            source_version = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+            locked = tomllib.loads((seed / "uv.lock").read_text(encoding="utf-8"))["package"]
+            lock_version, = [entry["version"] for entry in locked if entry["name"] == "smart-student-allocation"]
+            assert source_version == "0.2.2" and lock_version == version
             bad_lock = personal("activate", "v0.2.2", ok=False)
-            assert "uv.lock" in bad_lock.stderr
-            assert state() == previous_state
+            cause = witness.rejection(bad_lock, "uv.lock project version disagrees with pyproject.toml")
+            record_cause("N3-lock", bad_lock, cause, {"tag": "v0.2.2", "source_version": source_version,
+                "lock_version": lock_version, "source_sha": lock_sha})
             passed("N3")
 
             # N4: genuine uv sync rejection under an empty offline dependency cache.
+            cache = base / "empty-offline-uv-cache"
+            cache.mkdir()
+            assert not list(cache.iterdir())
+            assert_remote_healthy()
             offline = personal("activate", candidate_tag, ok=False, settings={
-                "UV_CACHE_DIR": str(base / "empty-offline-uv-cache"), "UV_OFFLINE": "1",
+                "UV_CACHE_DIR": str(cache), "UV_OFFLINE": "1", "NO_COLOR": "1",
             })
-            assert "uv sync" in offline.stderr, (
-                "offline failure was not attributable to the uv sync step"
-            )
-            assert state() == previous_state
+            details = witness.offline_rejection(offline)
+            record_cause("N4", offline, "offline dependency cache miss", details | {
+                "cache_empty_before": True, "offline": True})
             passed("N4")
 
             # N5: independently obstruct the backup destination, with valid SQLite.
             backup_dir = client / ".matrix-personal" / "backups"
             backup_hold = client / ".matrix-personal" / "backups-ci-held"
             assert backup_dir.is_dir() and not backup_hold.exists()
+            assert_persisted(old_dir)
             backup_dir.rename(backup_hold)
             try:
                 backup_dir.write_text("not-a-directory", encoding="utf-8")
-                personal("activate", candidate_tag, ok=False)
-                assert state() == previous_state and semantic(db_path) == baseline
+                failure = personal("activate", candidate_tag, ok=False)
+                details = witness.obstruction_rejection(failure, backup_dir)
                 assert backup_dir.read_text(encoding="utf-8") == "not-a-directory"
+                record_cause("N5", failure, "obstructed snapshot destination", details)
             finally:
                 if backup_dir.is_file():
                     backup_dir.unlink()  # The disposable obstruction only.
@@ -612,18 +679,31 @@ assert ini.value('ci/d4-two-version') == 'preserved'
             passed("N5")
 
             # N6: genuine corrupt SQLite causes online backup failure.
+            assert_persisted(old_dir)
             bad = years / "broken.sqlite"
             bad.write_bytes(b"controlled-invalid-sqlite")
             try:
+                before_failed = witness.inventory(backup_dir)
                 backup_failure = personal("activate", candidate_tag, ok=False)
-                assert "PERSONAL RELEASE FAILED" in backup_failure.stderr
+                cause = witness.rejection(backup_failure, "file is not a database")
+                new_failed = witness.inventory(backup_dir) - before_failed
+                assert len(new_failed) == 1
+                failed_snapshot = backup_dir / next(iter(new_failed))
+                assert witness.SNAPSHOT_NAME.fullmatch(failed_snapshot.name)
+                assert (failed_snapshot / bad.name).is_file()
+                assert not (failed_snapshot / "README.txt").exists()
                 assert bad.read_bytes() == b"controlled-invalid-sqlite"
-                assert state() == previous_state and semantic(db_path) == baseline
+                record_cause("N6", backup_failure, cause, {"partial_snapshot": failed_snapshot.name,
+                    "corrupt_source_sha256": checksum(bad), "completion_marker": False})
             finally:
                 bad.unlink()  # Synthetic test file only, never real user data.
             passed("N6")
 
-            personal("activate", candidate_tag)
+            before_upgrade = witness.inventory(backup_dir)
+            activation = personal("activate", candidate_tag)
+            snapshot = witness.activation_snapshot(activation, backup_dir, before_upgrade,
+                                                   candidate_tag, expected)
+            after_upgrade = witness.inventory(backup_dir)
             upgraded = state()
             assert upgraded["current"] == {
                 "tag": candidate_tag, "sha": expected, "version": version, "python": pin,
@@ -634,24 +714,22 @@ assert ini.value('ci/d4-two-version') == 'preserved'
             assert old_dir.is_dir() and git(old_dir, "rev-parse", "HEAD") == old_commit
             assert git(client, "cat-file", "-t", f"refs/tags/{candidate_tag}") == "tag"
             assert git(client, "rev-parse", f"refs/tags/{candidate_tag}^{{commit}}") == expected
-            personal("start")
-            personal("start")  # Real second start: persisted state must survive restart.
+            start_observed("candidate", new_dir, version)
+            assert_persisted(new_dir)
+            start_observed("restart", new_dir, version)
             assert_persisted(new_dir)
             passed("UPGRADE")
             passed("PERSISTENCE")
             passed("WORKTREES")
 
             # A fresh copy of the real pre-activation backup can be recovered, separately.
-            backups = sorted((client / ".matrix-personal" / "backups").iterdir())
-            valid_backups = [b for b in backups if (b / db_path.name).is_file()]
-            assert valid_backups
-            restore_copy = base / "restored-copy.sqlite"
-            with (
-                closing(sqlite3.connect(valid_backups[-1] / db_path.name)) as source,
-                closing(sqlite3.connect(restore_copy)) as dest,
-            ):
-                source.backup(dest)
-            assert semantic(restore_copy) == baseline
+            recovery = witness.recover_snapshot(snapshot, base / "restored-copy", {
+                db_path.name: baseline, active_db.name: active_baseline,
+            }, expected_settings, semantic)
+            evidence["recovery"] = recovery | {"before": sorted(before_upgrade),
+                "after": sorted(after_upgrade), "activation_sha": upgraded["current"]["sha"],
+                "old_tag": upgraded["previous"]["tag"], "new_tag": upgraded["current"]["tag"]}
+            assert_persisted(new_dir)
             passed("RECOVERY")
 
             # N7: the semantic oracle actually catches relationship/data changes.
@@ -662,6 +740,19 @@ assert ini.value('ci/d4-two-version') == 'preserved'
                 db.commit()
             assert semantic(modified_copy) != baseline
             assert semantic(db_path) == baseline
+            # Apply the same semantic discriminator to the actual consumed DB copy.
+            modified_active = base / "modified-active-copy.sqlite"
+            shutil.copy2(active_db, modified_active)
+            with closing(sqlite3.connect(modified_active)) as db:
+                db.execute("UPDATE runs SET status='corrupted' WHERE run_uuid='d4-upgrade-synthetic'")
+                db.commit()
+            try:
+                witness.validate_persistence(semantic, {db_path: baseline, modified_active: active_baseline})
+            except AssertionError:
+                pass
+            else:
+                raise AssertionError("Active DB mutation was not detected by persistence oracle")
+            assert_persisted(new_dir)
             passed("N7")
 
             # N8: code rollback does not repair deliberately incompatible schema state.
@@ -670,20 +761,34 @@ assert ini.value('ci/d4-two-version') == 'preserved'
             with closing(sqlite3.connect(incompatible)) as db:
                 db.execute("UPDATE schema_meta SET schema_version=999 WHERE id=1")
                 db.commit()
-            assert semantic(incompatible)["schema"] == 999
+            incompatible_before = semantic(incompatible)
+            assert incompatible_before["schema"] == 999
             incompatible_env = env | {"MATRIX_TEST_DB": str(incompatible)}
             refusal = run(["uv", "run", "--no-sync", "--locked", "python", "-c",
-                "import os; from pathlib import Path; "
-                "from app.infra.local_database import LocalDatabase; "
-                "LocalDatabase(Path(os.environ['MATRIX_TEST_DB'])).initialize()"],
-                cwd=old_dir, env=incompatible_env, ok=False)
-            assert refusal.returncode != 0 and semantic(incompatible)["schema"] == 999
+                """
+import json, os
+from pathlib import Path
+from app.infra.local_database import LocalDatabase
+from app.infra.errors import SchemaVersionMismatchError
+try:
+    LocalDatabase(Path(os.environ['MATRIX_TEST_DB'])).initialize()
+except SchemaVersionMismatchError as exc:
+    print(json.dumps({"exception": type(exc).__name__, "expected": exc.expected_version,
+                      "actual": exc.actual_version}))
+    raise SystemExit(1) from None
+"""], cwd=old_dir, env=incompatible_env, ok=False)
+            details = witness.schema_rejection(refusal)
+            assert semantic(incompatible) == incompatible_before
+            record_cause("N8", refusal, "SchemaVersionMismatchError", details,
+                         prior=upgraded, directory=new_dir)
+            passed("N8")
             personal("rollback")
             rolled = state()
             assert rolled["current"] == previous_state["current"]
             assert rolled["previous"] is None
-            assert semantic(db_path) == baseline
-            passed("N8")
+            assert git(old_dir, "rev-parse", "HEAD") == old_commit
+            start_observed("rollback", old_dir, "0.1.0")
+            assert_persisted(old_dir)
             passed("ROLLBACK")
 
     print("PUBLISHED TWO-VERSION WINDOWS UPGRADE PASS", old_commit, expected)
