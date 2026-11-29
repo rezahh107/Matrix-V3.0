@@ -546,10 +546,10 @@ assert ini.value('ci/d4-two-version') == 'preserved'
             assert dirty_status.strip() == "M README.md"
             dirty_sha = checksum(readme)
             dirty = personal("activate", candidate_tag, ok=False)
-            witness.rejection(dirty, f"Local edits/untracked files in {client}; move or back them up first")
+            cause = witness.dirty_rejection(dirty, client)
             assert checksum(readme) == dirty_sha
             assert git(client, "status", "--porcelain=v1", "--untracked-files=all") == dirty_status
-            record_cause("N1", dirty, "dirty checkout", {"dirty_status": dirty_status.strip(),
+            record_cause("N1", dirty, cause, {"dirty_status": dirty_status.strip(),
                 "local_edit_sha256": dirty_sha})
             readme.write_bytes(original_readme)
             assert git(client, "status", "--porcelain=v1") == ""

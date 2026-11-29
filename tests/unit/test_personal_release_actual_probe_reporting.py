@@ -517,3 +517,22 @@ def test_new_witness_required_at_registration_and_final(tmp_path: Path, case: st
     with pytest.raises(AssertionError), _record_v020_qualification(evidence, tmp_path):
         _complete(evidence)
     assert _saved(tmp_path)["conclusion"] == "FAIL"
+
+
+
+def test_013_dirty_checkout_filesystem_identity(tmp_path: Path) -> None:
+    checkout = tmp_path / "client"
+    checkout.mkdir()
+    alias = checkout / ".." / "client"
+    other = tmp_path / "other"
+    other.mkdir()
+    def result(path: Path, code: int = 1) -> subprocess.CompletedProcess[str]:
+        return _result(f"Local edits/untracked files in {path}; move or back them up first", code)
+    assert witness.dirty_rejection(result(checkout), checkout) == "dirty checkout"
+    assert witness.dirty_rejection(result(alias), checkout) == "dirty checkout"
+    with pytest.raises(AssertionError, match="different checkout"):
+        witness.dirty_rejection(result(other), checkout)
+    with pytest.raises(AssertionError, match="cause mismatch"):
+        witness.dirty_rejection(_result("Command failed: git status"), checkout)
+    with pytest.raises(AssertionError, match="cause mismatch"):
+        witness.dirty_rejection(result(checkout, 2), checkout)

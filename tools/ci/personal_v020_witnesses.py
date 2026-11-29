@@ -36,6 +36,27 @@ def rejection(result: CompletedProcess[str], expected: str) -> str:
     return failures[0]
 
 
+def dirty_rejection(result: CompletedProcess[str], checkout: Path) -> str:
+    """Verify the exact dirty-checkout reason using filesystem identity, not path spelling."""
+    prefix = "Local edits/untracked files in "
+    suffix = "; move or back them up first"
+    failures = [line.removeprefix("PERSONAL RELEASE FAILED: ") for line in
+                result.stderr.splitlines() if line.startswith("PERSONAL RELEASE FAILED: ")]
+    shape = (len(failures) == 1 and failures[0].startswith(prefix)
+             and failures[0].endswith(suffix))
+    if result.returncode != 1 or not shape:
+        raise AssertionError(f"Dirty checkout cause mismatch: exit={result.returncode}, "
+                             f"messages={len(failures)}, dirty_shape={shape}")
+    reported_path = Path(failures[0][len(prefix):-len(suffix)])
+    try:
+        matches = reported_path.is_absolute() and reported_path.samefile(checkout)
+    except OSError:
+        matches = False
+    if not matches:
+        raise AssertionError("Dirty checkout diagnostic identified a different checkout")
+    return "dirty checkout"
+
+
 def offline_rejection(result: CompletedProcess[str]) -> dict[str, str]:
     rejection(result, "Command failed: uv sync")
     # uv's cache-miss diagnostic must identify BOTH absence in cache and disabled
