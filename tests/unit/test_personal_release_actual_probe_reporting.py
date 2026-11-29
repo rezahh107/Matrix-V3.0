@@ -536,3 +536,25 @@ def test_013_dirty_checkout_filesystem_identity(tmp_path: Path) -> None:
         witness.dirty_rejection(_result("Command failed: git status"), checkout)
     with pytest.raises(AssertionError, match="cause mismatch"):
         witness.dirty_rejection(result(checkout, 2), checkout)
+
+
+
+def test_013_backup_obstruction_filesystem_identity(tmp_path: Path) -> None:
+    parent = tmp_path / "client"
+    parent.mkdir()
+    root = parent / "backups"
+    root.write_text("obstructed")
+    alias = parent / ".." / "client" / "backups"
+    other = parent / "other"
+    other.write_text("unrelated obstruction")
+    def actual(path: Path) -> subprocess.CompletedProcess[str]:
+        try:
+            (path / SNAP).mkdir(parents=True, exist_ok=False)
+        except OSError as exc:
+            return _result(str(exc))
+        raise AssertionError("Fixture must obstruct mkdir")
+    assert witness.obstruction_rejection(actual(root), root)["destination"] in {"backups", SNAP}
+    assert witness.obstruction_rejection(actual(alias), root)["destination"] in {"backups", SNAP}
+    with pytest.raises(AssertionError, match="unrelated path"):
+        witness.obstruction_rejection(actual(other), root)
+    assert root.read_text() == "obstructed"

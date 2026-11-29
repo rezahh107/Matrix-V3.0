@@ -36,6 +36,13 @@ def rejection(result: CompletedProcess[str], expected: str) -> str:
     return failures[0]
 
 
+def _same_existing_path(observed: Path, expected: Path) -> bool:
+    try:
+        return observed.is_absolute() and observed.samefile(expected)
+    except OSError:
+        return False
+
+
 def dirty_rejection(result: CompletedProcess[str], checkout: Path) -> str:
     """Verify the exact dirty-checkout reason using filesystem identity, not path spelling."""
     prefix = "Local edits/untracked files in "
@@ -48,11 +55,7 @@ def dirty_rejection(result: CompletedProcess[str], checkout: Path) -> str:
         raise AssertionError(f"Dirty checkout cause mismatch: exit={result.returncode}, "
                              f"messages={len(failures)}, dirty_shape={shape}")
     reported_path = Path(failures[0][len(prefix):-len(suffix)])
-    try:
-        matches = reported_path.is_absolute() and reported_path.samefile(checkout)
-    except OSError:
-        matches = False
-    if not matches:
+    if not _same_existing_path(reported_path, checkout):
         raise AssertionError("Dirty checkout diagnostic identified a different checkout")
     return "dirty checkout"
 
@@ -93,10 +96,13 @@ def obstruction_rejection(result: CompletedProcess[str], root: Path) -> dict[str
     if result.returncode != 1 or len(failures) != 1 or not failures[0].startswith(expected_head):
         raise AssertionError("Activation did not fail at the obstructed backup destination")
     observed = Path(ast.literal_eval(failures[0][len(expected_head):]))
-    if observed != root and not (observed.parent == root and SNAPSHOT_NAME.fullmatch(observed.name)):
+    root_matches = _same_existing_path(observed, root)
+    child_matches = (SNAPSHOT_NAME.fullmatch(observed.name) is not None
+                     and _same_existing_path(observed.parent, root))
+    if not root.is_file() or not (root_matches or child_matches):
         raise AssertionError("Backup error identified an unrelated path")
     return {"errno": error_number, "winerror": winerror, "exception": error_type,
-            "destination": "backups" if observed == root else observed.name}
+            "destination": "backups" if root_matches else observed.name}
 
 
 def schema_rejection(result: CompletedProcess[str]) -> dict[str, object]:
