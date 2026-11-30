@@ -2,20 +2,25 @@
 
 import ast
 import json
+import os
 import sqlite3
 import subprocess
+import sys
+import tempfile
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from tools.ci import personal_v020_witnesses as witness
+from tools.ci import probe_personal_release_actual_windows as probe
 from tools.ci.probe_personal_release_actual_windows import (
     _n2_rejection_witness,
     _record_two_version_evidence,
-    _record_v020_qualification,
+    _record_v020_qualification as _actual_record_v020_qualification,
     _register_v020_case,
 )
 
@@ -313,9 +318,58 @@ SETTINGS = {"enable_history_metrics": True, "d4_user_setting": "preserved"}
 DBS = {"smart_alloc_current.sqlite": 2.0, "smart_alloc_1405.sqlite": 1.0}
 
 
+IDENTITY = {
+    "scenario": "published-v0.1.0-to-candidate-v0.2.0",
+    "source": {"old_commit": OLD, "candidate_commit": NEW, "candidate_tree": "f" * 40,
+               "old_tag_object": "e" * 40, "candidate_version": "0.2.0", "python_pin": "3.11"},
+    "environment": "github-hosted-windows-disposable",
+    "invocation": {"GITHUB_RUN_ID": "100", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_JOB": "current-head-flaky-ui", "RUNNER_ENVIRONMENT": "github-hosted"},
+    "runtime": {"windows": "synthetic-only", "python": "3.11"},
+}
+NATIVE_EXPECTED = {"diagnostics_ratio": 0.55, "fallback_ratio": 0.28}
+NATIVE_OBSERVED = {"namespaces": ["YourOrganization/MentorAllocation", "YourOrg/AllocationApp"],
+                   "native": True, "theme_preference": "dark", "theme_mode": "dark",
+                   "palette_window": "#191b1d", "diagnostics_visible": True,
+                   "saved_layout": True, "diagnostics_ratio": 0.55}
+
+
 def _data(metric: float) -> dict[str, object]:
+    # Independent structural report fixture. Not a Windows observation or a real DB.
+    stamp = "2026-01-01T00:00:00.000000Z"
+    runs, metrics, summaries, traces, qa = [], [], [], [], []
+    for index, uuid in enumerate(("d4-upgrade-synthetic", "d4-other-synthetic")):
+        rid = index + 1
+        runs.append([rid, uuid, stamp, stamp, "synthetic", "synthetic", "allocate", None, None,
+                     "{}", "{}", rid, rid, 0, None, None, "success", f"synthetic-{metric}-{index}"])
+        metrics.append([rid, rid, "D4.synthetic", metric + 10 * index])
+        summaries.append([rid, rid, "D4.synthetic.qa", "info", rid])
+        payload = json.dumps({"columns": ["synthetic_value", "synthetic_uuid"], "index": [0], "data": [[rid, uuid]]})
+        traces.append([rid, payload, None, None])
+        qa.append([rid, payload, payload, None])
+    tables = {"schema_meta": [[1, 13, "1.0.3", "1.0.2", stamp]], "runs": runs,
+              "run_metrics": metrics, "qa_summary": summaries, "trace_snapshots": traces,
+              "qa_snapshots": qa, "roster_sources": [[1, "students", "synthetic-roster.xlsx", stamp, "1405"]],
+              "year_meta": [[1, "1405", stamp]] if metric == 1.0 else [],
+              "reference_meta": [["groupcodes", stamp, "builtin:ssot", 33, "builtin:ssot", None, None],
+                                 ["schools", stamp, "synthetic", 2, "synthetic-v1", "synthetic-schools.xlsx", stamp]],
+              "groupcodes": [[n, "synthetic", 1, "synthetic", 1, None, None, None] for n in range(1, 34)],
+              "schools": [[900001, "synthetic-school-A", 0, 1, 1, "synthetic-v1", "synthetic-schools.xlsx", "2026-01-01"],
+                          [900002, "synthetic-school-B", 1, 0, 1, "synthetic-v1", "synthetic-schools.xlsx", "2026-01-01"]]}
     return {"integrity": "ok", "foreign_keys": [], "schema": 13,
-            "runs": [("d4-upgrade-synthetic", "success")], "metrics": [("D4.synthetic", metric)]}
+            "runs": [["d4-upgrade-synthetic", "success"]], "metrics": [["D4.synthetic", metric]], "tables": tables}
+
+
+def _expected_databases() -> dict[str, dict]:
+    return {name: _data(metric) for name, metric in DBS.items()}
+
+
+@contextmanager
+def _record_v020_qualification(evidence: dict, report_dir: Path, expected: dict | None = None):
+    # Expected values are a fresh independent fixture, not sourced from mutable evidence.
+    with _actual_record_v020_qualification(evidence, report_dir, deepcopy(IDENTITY),
+                                           _expected_databases() if expected is None else expected,
+                                           deepcopy(NATIVE_EXPECTED)):
+        yield
 
 
 def _new_witnesses() -> dict[str, object]:
@@ -337,10 +391,19 @@ def _new_witnesses() -> dict[str, object]:
         consumers[stage] = {"database": "smart_alloc_current.sqlite", "source": f"v{version}--{sha[:12]}",
             "consumer": "app.ui.main_window", "version": version, "exit_code": 0, "schema": 13,
             "run": ["d4-upgrade-synthetic", "success"], "metrics": [["D4.synthetic", 2.0]], "setting": True}
-    return {"source": {"old_commit": OLD, "candidate_commit": NEW}, "causal_witnesses": facts,
+    databases = _expected_databases()
+    for value in consumers.values():
+        value["material_rows"] = {k: deepcopy(databases["smart_alloc_current.sqlite"]["tables"][k])
+                                  for k in ("runs", "run_metrics", "qa_summary")}
+        value["native_settings"] = deepcopy(NATIVE_OBSERVED)
+    return {**deepcopy(IDENTITY), "causal_witnesses": facts,
+            "semantic_expected": deepcopy(databases),
+            "semantic_stages": {stage: deepcopy(databases) for stage in consumers},
+            "native_expected": deepcopy(NATIVE_EXPECTED),
+            "native_seed": deepcopy(NATIVE_OBSERVED) | {"saved_layout": False, "layout_written": True, "fallback_ratio": 0.28},
             "consumers": consumers, "recovery": {"before": [OLDER], "after": [OLDER, SNAP],
             "snapshot": SNAP, "completion_marker": True, "files": sorted(set(DBS) | {"README.txt", "user_settings.json"}),
-            "settings": SETTINGS.copy(), "recovered": {name: _data(metric) for name, metric in DBS.items()},
+            "settings": SETTINGS.copy(), "recovered": deepcopy(databases), "backup": deepcopy(databases),
             "activation_sha": NEW, "old_tag": "v0.1.0", "new_tag": "v0.2.0"}}
 
 
@@ -391,11 +454,16 @@ def test_013_schema_rejection_not_import_error() -> None:
         witness.schema_rejection(subprocess.CompletedProcess([], 1, "", "ImportError"))
 
 
-def _sqlite(path: Path, metric: float) -> None:
-    with closing(sqlite3.connect(path)) as db:
-        db.executescript("CREATE TABLE schema_meta(id INTEGER PRIMARY KEY, schema_version INTEGER); INSERT INTO schema_meta VALUES(1,13); CREATE TABLE runs(id INTEGER PRIMARY KEY, run_uuid TEXT, status TEXT); INSERT INTO runs VALUES(1,'d4-upgrade-synthetic','success'); CREATE TABLE run_metrics(run_id INTEGER REFERENCES runs(id), metric_key TEXT, metric_value REAL);")
-        db.execute("INSERT INTO run_metrics VALUES(1,'D4.synthetic',?)", (metric,))
-        db.commit()
+def _sqlite(path: Path, metric: float) -> dict:
+    # Real LocalDatabase, with the actual qualification fixture producer.
+    # Compare material logical observations taken before any destructive test.
+    with patch.dict(os.environ, {"MATRIX_TEST_DB": str(path), "MATRIX_TEST_METRIC": str(metric)}):
+        exec(compile(witness.SEED_DATABASE, "<synthetic-db-seed>", "exec"), {})
+    value = witness.semantic_database(path)
+    witness.validate_seed(value, metric)
+    assert len(value["tables"]["runs"]) == 2
+    assert [row[3] for row in value["tables"]["run_metrics"]] == [metric, metric + 10]
+    return value
 
 
 def _semantic(path: Path) -> dict[str, object]:
@@ -408,12 +476,19 @@ def _semantic(path: Path) -> dict[str, object]:
     return ns["semantic"](path)
 
 
-def _snapshot(path: Path) -> None:
+def _snapshot(path: Path) -> dict:
     path.mkdir()
-    for name, metric in DBS.items():
-        _sqlite(path / name, metric)
+    expected = {}
+    with tempfile.TemporaryDirectory() as temporary:
+        for name, metric in DBS.items():
+            source = Path(temporary) / name
+            expected[name] = _sqlite(source, metric)
+            with (closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)) as src,
+                  closing(sqlite3.connect(path / name)) as target):
+                src.backup(target)
     (path / "README.txt").write_text(witness.MARKER, encoding="utf-8")
     (path / "user_settings.json").write_text(json.dumps(SETTINGS), encoding="utf-8")
+    return expected
 
 
 def test_014_activation_identity_not_older_equivalent(tmp_path: Path) -> None:
@@ -430,7 +505,7 @@ def test_014_activation_identity_not_older_equivalent(tmp_path: Path) -> None:
 @pytest.mark.parametrize("defect", ["none", "missing-marker", "missing-db", "missing-json", "invalid-db", "altered-db", "altered-settings"])
 def test_014_recovery_requires_complete_semantic_snapshot(tmp_path: Path, defect: str) -> None:
     snapshot = tmp_path / SNAP
-    _snapshot(snapshot)
+    expected = _snapshot(snapshot)
     path = snapshot / "smart_alloc_current.sqlite"
     if defect == "missing-marker":
         (snapshot / "README.txt").unlink()
@@ -446,7 +521,6 @@ def test_014_recovery_requires_complete_semantic_snapshot(tmp_path: Path, defect
             db.commit()
     elif defect == "altered-settings":
         (snapshot / "user_settings.json").write_text("{}")
-    expected = {name: _data(metric) for name, metric in DBS.items()}
     if defect == "none":
         result = witness.recover_snapshot(snapshot, tmp_path / "restored", expected, SETTINGS, _semantic)
         assert result["recovered"] == expected
@@ -459,13 +533,12 @@ def test_017_actual_active_database_mutation_rejected(tmp_path: Path) -> None:
     expected = {}
     for name, metric in DBS.items():
         path = tmp_path / name
-        _sqlite(path, metric)
-        expected[path] = _data(metric)
+        expected[path] = _sqlite(path, metric)
     witness.validate_persistence(_semantic, expected)
     with closing(sqlite3.connect(tmp_path / "smart_alloc_current.sqlite")) as db:
         db.execute("UPDATE runs SET status='changed'")
         db.commit()
-    assert _semantic(tmp_path / "smart_alloc_1405.sqlite") == _data(1.0)
+    assert _semantic(tmp_path / "smart_alloc_1405.sqlite") == expected[tmp_path / "smart_alloc_1405.sqlite"]
     with pytest.raises(AssertionError, match="smart_alloc_current"):
         witness.validate_persistence(_semantic, expected)
 
@@ -505,7 +578,7 @@ def test_new_witness_required_at_registration_and_final(tmp_path: Path, case: st
     evidence = _evidence()
     tree = ast.parse(Path(probe.__file__).read_text(encoding="utf-8"))
     node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "passed")
-    ns = dict(vars(probe), evidence=evidence)
+    ns = dict(vars(probe), evidence=evidence, expected_databases=_expected_databases(), expected_native=deepcopy(NATIVE_EXPECTED))
     exec(compile(ast.Module(body=[node], type_ignores=[]), probe.__file__, "exec"), ns)
     ns["passed"](case)
     assert case in evidence["cases"]
@@ -558,3 +631,188 @@ def test_013_backup_obstruction_filesystem_identity(tmp_path: Path) -> None:
     with pytest.raises(AssertionError, match="unrelated path"):
         witness.obstruction_rejection(actual(other), root)
     assert root.read_text() == "obstructed"
+
+
+@pytest.mark.parametrize("sql", [
+    "DELETE FROM runs WHERE run_uuid='d4-upgrade-synthetic'",
+    "DELETE FROM runs WHERE run_uuid='d4-other-synthetic'",
+    "DELETE FROM run_metrics WHERE run_id=2",
+    "UPDATE qa_summary SET run_id=1 WHERE run_id=2",
+    "UPDATE runs SET message='changed' WHERE id=2",
+    "UPDATE run_metrics SET metric_value=999 WHERE run_id=2",
+    "DELETE FROM trace_snapshots WHERE run_id=2",
+    "DELETE FROM qa_snapshots WHERE run_id=2",
+    "UPDATE roster_sources SET file_name='changed'",
+    "DELETE FROM schools WHERE \"کد مدرسه\"=900002",
+    "UPDATE groupcodes SET is_active=0 WHERE group_code=(SELECT MIN(group_code) FROM groupcodes)",
+    "DELETE FROM reference_meta WHERE table_name='schools'",
+    "UPDATE year_meta SET academic_year='1404'",
+])
+def test_019_material_mutation_rejected(tmp_path: Path, sql: str) -> None:
+    path = tmp_path / "smart_alloc_1405.sqlite"
+    expected = _sqlite(path, 1.0)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute(sql)
+        db.commit()
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    with pytest.raises(AssertionError, match="Persisted semantic data differ"):
+        witness.validate_persistence(witness.semantic_database, {path: expected})
+
+
+@pytest.mark.parametrize("where", ["backup", "restored"])
+def test_019_nonselected_recovery_loss(tmp_path: Path, where: str) -> None:
+    snapshot = tmp_path / SNAP
+    expected = _snapshot(snapshot)
+    dest = tmp_path / "restored"
+    def mutate(path: Path) -> None:
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("DELETE FROM runs WHERE id=2")
+            db.commit()
+            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    name = "smart_alloc_current.sqlite"
+    if where == "backup":
+        mutate(snapshot / name)
+    def observe(path: Path) -> dict:
+        if where == "restored" and path == dest / name:
+            mutate(path)
+        return witness.semantic_database(path)
+    with pytest.raises(AssertionError, match="semantic data differ"):
+        witness.recover_snapshot(snapshot, dest, expected, SETTINGS, observe)
+
+
+@pytest.mark.parametrize("mutation", ["healthy", "wrong_tree", "wrong_tag", "wrong_version", "wrong_pin",
+    "wrong_candidate", "missing_scenario", "wrong_environment", "wrong_attempt", "wrong_runtime",
+    "same_backup", "absent_partial", "bad_marker", "duplicate_inventory", "impossible_inventory",
+    "nonselected_loss", "missing_material", "missing_native", "wrong_namespace", "wrong_preference",
+    "wrong_palette", "hidden_diagnostics", "fallback_layout", "missing_stage", "seed_not_written"])
+def test_rev03_final_boundary(tmp_path: Path, mutation: str) -> None:
+    report = _evidence()
+    _complete(report)
+    if mutation == "wrong_tree":
+        report["source"]["candidate_tree"] = "c" * 40
+    if mutation == "wrong_tag":
+        report["source"]["old_tag_object"] = "c" * 40
+    if mutation == "wrong_version":
+        report["source"]["candidate_version"] = "0.3.0"
+    if mutation == "wrong_pin":
+        report["source"]["python_pin"] = "3.12"
+    if mutation == "wrong_candidate":
+        wrong = "c" * 40
+        report["source"]["candidate_commit"] = report["recovery"]["activation_sha"] = wrong
+        report["causal_witnesses"]["N3-tag"]["source_sha"] = wrong
+        for value in report["consumers"].values():
+            if value["version"] == "0.2.0":
+                value["source"] = f"v0.2.0--{wrong[:12]}"
+    if mutation == "missing_scenario":
+        del report["scenario"]
+    if mutation == "wrong_environment":
+        report["environment"] = "other"
+    if mutation == "wrong_attempt":
+        report["invocation"]["GITHUB_RUN_ATTEMPT"] = "2"
+    if mutation == "wrong_runtime":
+        report["runtime"]["python"] = "3.12"
+    if mutation == "same_backup":
+        report["causal_witnesses"]["N6"]["partial_snapshot"] = SNAP
+    if mutation == "absent_partial":
+        report["recovery"]["before"].remove(OLDER)
+        report["recovery"]["after"].remove(OLDER)
+    if mutation == "bad_marker":
+        report["causal_witnesses"]["N6"]["completion_marker"] = True
+    if mutation == "duplicate_inventory":
+        report["recovery"]["before"].append(OLDER)
+    if mutation == "impossible_inventory":
+        report["recovery"]["after"].append("impossible-extra")
+    if mutation == "nonselected_loss":
+        report["recovery"]["recovered"]["smart_alloc_current.sqlite"]["tables"]["runs"].pop()
+    if mutation == "missing_material":
+        del report["consumers"]["baseline"]["material_rows"]
+    if mutation == "missing_native":
+        del report["consumers"]["baseline"]["native_settings"]
+    if mutation == "wrong_namespace":
+        report["consumers"]["candidate"]["native_settings"]["namespaces"] = ["other"]
+    if mutation == "wrong_preference":
+        report["consumers"]["baseline"]["native_settings"]["theme_preference"] = "light"
+    if mutation == "wrong_palette":
+        report["consumers"]["restart"]["native_settings"]["palette_window"] = "#edeff1"
+    if mutation == "hidden_diagnostics":
+        report["consumers"]["rollback"]["native_settings"]["diagnostics_visible"] = False
+    if mutation == "fallback_layout":
+        report["consumers"]["candidate"]["native_settings"]["diagnostics_ratio"] = 0.28
+    if mutation == "missing_stage":
+        del report["consumers"]["rollback"]
+    if mutation == "seed_not_written":
+        report["native_seed"]["layout_written"] = False
+    if mutation == "healthy":
+        with _record_v020_qualification(report, tmp_path):
+            pass
+        assert _saved(tmp_path)["conclusion"] == "PASS"
+    else:
+        with pytest.raises(AssertionError, match="Qualification report identity" if mutation.startswith("wrong_") and mutation not in {"wrong_namespace", "wrong_preference", "wrong_palette"} or mutation == "missing_scenario" else None):
+            with _record_v020_qualification(report, tmp_path):
+                pass
+        assert _saved(tmp_path)["conclusion"] == "FAIL"
+
+
+@pytest.mark.parametrize("primary,publication", [(False, False), (True, False), (False, True), (True, True)])
+def test_020_operation_and_publication_failures(tmp_path: Path, monkeypatch, primary: bool, publication: bool) -> None:
+    target = tmp_path / "two-version-upgrade.json"
+    target.write_text('{"conclusion":"PASS","stale":true}')
+    if publication:
+        def fail(*args):
+            raise PermissionError("injected replace failure")
+        monkeypatch.setattr(probe.os, "replace", fail)
+    evidence = {}
+    def operation():
+        with _record_two_version_evidence(evidence, tmp_path):
+            assert not target.exists()
+            if primary:
+                raise ValueError("operation failure")
+    if primary:
+        with pytest.raises(ValueError, match="operation failure") as exc:
+            operation()
+        if publication:
+            assert any("PermissionError" in note for note in exc.value.__notes__)
+    elif publication:
+        with pytest.raises(PermissionError):
+            operation()
+    else: operation()
+    assert not list(tmp_path.glob("*.tmp"))
+    if publication:
+        assert not target.exists()
+    else:
+        result = _saved(tmp_path)
+        assert "stale" not in result
+        assert result["conclusion"] == ("FAIL" if primary else "PASS")
+
+
+def test_005_fresh_invocation(tmp_path: Path, monkeypatch) -> None:
+    dest = tmp_path / "evidence"
+    dest.mkdir()
+    out = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    with pytest.raises(FileExistsError):
+        probe._prepare_evidence_directory(dest)
+    assert not out.exists()
+    fresh = tmp_path / "fresh"
+    probe._prepare_evidence_directory(fresh)
+    assert fresh.is_dir() and out.read_text() == f"evidence_dir={fresh}\n"
+
+
+def test_005_early_host_rejection(tmp_path: Path) -> None:
+    dest = tmp_path / "never-created"
+    out = tmp_path / "github-output"
+    env = os.environ | {"MATRIX_UPGRADE_EVIDENCE_DIR": str(dest), "GITHUB_OUTPUT": str(out), "GITHUB_ACTIONS": "false"}
+    result = subprocess.run([sys.executable, "-m", "tools.ci.probe_personal_release_actual_windows"], env=env, capture_output=True, text=True)
+    assert result.returncode != 0 and "disposable Windows Actions" in result.stderr
+    assert not dest.exists() and not out.exists()
+
+
+def test_003_future_version_rejected(monkeypatch) -> None:
+    monkeypatch.setenv("MATRIX_EXPECTED_SOURCE_SHA", "a" * 40)
+    monkeypatch.setattr(probe, "select_candidate_identity", lambda root: ("0.3.0", "3.11", "v0.3.0"))
+    with pytest.raises(AssertionError):
+        probe.qualify_published_two_version_upgrade()

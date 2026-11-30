@@ -6,9 +6,11 @@ no GitHub tag, published version, or organizational records are involved.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
+import platform
 import re
 import sqlite3
 import subprocess
@@ -61,9 +63,27 @@ def checksum(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _prepare_evidence_directory(path: Path) -> None:
+    """Only a freshly created invocation directory may be selected for upload."""
+    path.mkdir(parents=True, exist_ok=False)
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with Path(output).open("a", encoding="utf-8") as stream:
+            stream.write(f"evidence_dir={path}\n")
+
+
+def _require_hosted_windows_lab() -> None:
+    if (os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or os.environ.get("RUNNER_OS") != "Windows"
+            or os.environ.get("GITHUB_REPOSITORY", "").lower() != "rezahh107/matrix-v3.0"
+            or os.environ.get("GITHUB_JOB") != "current-head-flaky-ui"):
+        raise RuntimeError("This probe only runs in disposable Windows Actions laboratory")
+
+
 def main() -> None:
-    if os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true":
-        raise RuntimeError("This probe only runs in disposable Windows Actions")
+    _require_hosted_windows_lab()
+    _prepare_evidence_directory(Path(os.environ["MATRIX_UPGRADE_EVIDENCE_DIR"]))
     root = Path(__file__).resolve().parents[2]
     expected = os.environ["MATRIX_EXPECTED_SOURCE_SHA"]
     if re.fullmatch(r"[0-9a-f]{40}", expected) is None:
@@ -182,23 +202,49 @@ def main() -> None:
 
 
 
+def _publish_report(evidence: dict[str, object], path: Path) -> None:
+    """Publish complete JSON atomically in the dedicated evidence directory."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".two-version-", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        os.replace(temporary, path)
+    except BaseException as exc:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                exc.add_note(f"Temporary report cleanup failed: {cleanup_error}")
+        raise
+
+
 @contextmanager
 def _record_two_version_evidence(evidence: dict[str, object], report_dir: Path):
-    """Write a final verdict only after all enclosed work, including cleanup."""
+    """Keep primary operation failure, distinguish secondary publication failure."""
+    path = report_dir / "two-version-upgrade.json"
+    path.unlink(missing_ok=True)  # Only the known report in disposable evidence storage.
+    evidence["conclusion"] = "FAIL"
+    evidence.pop("failure", None)
     try:
         yield
     except Exception as exc:
-        evidence["conclusion"] = "FAIL"
         evidence["failure"] = {"type": type(exc).__name__, "detail": str(exc)[-600:]}
+        try:
+            _publish_report(evidence, path)
+        except Exception as publication:
+            detail = f"Report publication failed: {type(publication).__name__}: {publication}"
+            exc.add_note(detail)
+            print(detail, file=sys.stderr)
         raise
     else:
         evidence["conclusion"] = "PASS"
-    finally:
-        (report_dir / "two-version-upgrade.json").write_text(
-            json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-
+        try:
+            _publish_report(evidence, path)
+        except BaseException:
+            evidence["conclusion"] = "FAIL"
+            raise
 
 
 # This contract belongs only to the v0.2.0 two-version scenario.
@@ -259,7 +305,8 @@ def _validate_n2_variants(variants: object) -> None:
             raise AssertionError("Missing-tag witness lacks specific Git rejection")
 
 
-def _validate_v020_evidence(evidence: dict[str, object]) -> None:
+def _validate_v020_evidence(evidence: dict[str, object], expected_identity: dict,
+                            expected_databases: dict[str, dict], expected_native: dict) -> None:
     cases = evidence.get("cases")
     if not isinstance(cases, dict) or set(cases) != set(_V020_CASE_ORACLES):
         raise AssertionError("Required case membership differs from the exact v0.2.0 set")
@@ -272,14 +319,25 @@ def _validate_v020_evidence(evidence: dict[str, object]) -> None:
     _validate_n2_variants(evidence.get("n2_variants"))
     for case in cases:
         witness.validate_case_witness(case, evidence)
+        witness.validate_material_case(case, evidence, expected_databases)
+        for stage in witness.STAGES.get(case, ()):
+            witness.validate_native(evidence["consumers"][stage].get("native_settings", {}), expected_native)
+    witness.validate_native(evidence.get("native_seed", {}), expected_native, seed=True)
+    if evidence.get("native_expected") != expected_native:
+        raise AssertionError("Native expected layout identity mismatch")
+    if any(evidence.get(key) != expected_identity[key] for key in ("scenario", "source", "environment", "invocation", "runtime")):
+        raise AssertionError("Qualification report identity differs from trusted source/scenario")
+    witness.validate_backup_consistency(evidence)
 
 
 @contextmanager
-def _record_v020_qualification(evidence: dict[str, object], report_dir: Path) -> Iterator[None]:
+def _record_v020_qualification(evidence: dict[str, object], report_dir: Path,
+                               expected_identity: dict, expected_databases: dict[str, dict],
+                               expected_native: dict) -> Iterator[None]:
     """Validate this scenario after enclosed cleanup, before the general reporter passes."""
     with _record_two_version_evidence(evidence, report_dir):
         yield
-        _validate_v020_evidence(evidence)
+        _validate_v020_evidence(evidence, expected_identity, expected_databases, expected_native)
 
 
 def _missing_tag_git_exit(events: list[dict[str, object]], tag: str) -> int:
@@ -330,7 +388,7 @@ def qualify_published_two_version_upgrade() -> None:
     version, pin, candidate_tag = select_candidate_identity(root)
     assert candidate_tag == "v0.2.0" and TAG_PATTERN.fullmatch(candidate_tag)
     assert git(root, "rev-parse", "HEAD") == expected
-    assert os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true"
+    _require_hosted_windows_lab()
 
     old_tag = "v0.1.0"
     old_commit = "36817ca03bc798fafc091a7bfa7afde22bc7ad76"
@@ -343,45 +401,43 @@ def qualify_published_two_version_upgrade() -> None:
     assert git(root, "cat-file", "-t", "refs/tags/v0.1.0") == "tag"
     assert git(root, "rev-parse", "refs/tags/v0.1.0^{commit}") == old_commit
 
-    evidence: dict[str, object] = {
+    import PySide6
+    from PySide6.QtCore import qVersion
+
+    expected_identity = {
         "scenario": "published-v0.1.0-to-candidate-v0.2.0",
         "source": {"old_tag_object": old_tag_object, "old_commit": old_commit,
                    "candidate_commit": expected,
                    "candidate_tree": git(root, "rev-parse", "HEAD^{tree}"),
                    "candidate_version": version, "python_pin": pin},
         "environment": "github-hosted-windows-disposable",
-        "cases": {},
-        "conclusion": "FAIL",
+        "invocation": {key: os.environ[key] for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB", "RUNNER_ENVIRONMENT")},
+        "runtime": {"windows": platform.platform(), "image_os": os.environ.get("ImageOS"),
+                    "image_version": os.environ.get("ImageVersion"), "git": git(root, "--version"),
+                    "uv": run(["uv", "--version"], cwd=root).stdout.strip(),
+                    "python": platform.python_version(), "pyside6": PySide6.__version__, "qt": qVersion(),
+                    "lock_sha256": checksum(root / "uv.lock")},
     }
+    evidence: dict[str, object] = copy.deepcopy(expected_identity) | {"cases": {}, "conclusion": "FAIL"}
+    expected_databases: dict[str, dict] = {}
+    expected_native: dict = {}
     report_dir = Path(os.environ["MATRIX_UPGRADE_EVIDENCE_DIR"])
-    report_dir.mkdir(parents=True, exist_ok=True)
+    assert report_dir.is_dir()
 
     def passed(case: str) -> None:
         witness.validate_case_witness(case, evidence)
+        witness.validate_material_case(case, evidence, expected_databases)
+        for stage in witness.STAGES.get(case, ()):
+            witness.validate_native(evidence["consumers"][stage].get("native_settings", {}), expected_native)
         _register_v020_case(evidence, case, {
             "status": "PASS", "oracle": _V020_CASE_ORACLES.get(case),
         })
 
     def semantic(path: Path) -> dict[str, object]:
-        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
-            refs = db.execute("PRAGMA foreign_key_check").fetchall()
-            schema = db.execute(
-                "SELECT schema_version FROM schema_meta WHERE id=1"
-            ).fetchone()[0]
-            runs = db.execute(
-                "SELECT run_uuid, status FROM runs WHERE run_uuid='d4-upgrade-synthetic'"
-            ).fetchall()
-            metrics = db.execute(
-                "SELECT rm.metric_key, rm.metric_value FROM run_metrics rm "
-                "JOIN runs r ON r.id=rm.run_id "
-                "WHERE r.run_uuid='d4-upgrade-synthetic'"
-            ).fetchall()
-        return {"integrity": integrity, "foreign_keys": refs, "schema": schema,
-                "runs": runs, "metrics": metrics}
+        return witness.semantic_database(path)
 
     # The outer report context must see errors from temporary-directory cleanup.
-    with _record_v020_qualification(evidence, report_dir):  # noqa: SIM117
+    with _record_v020_qualification(evidence, report_dir, expected_identity, expected_databases, expected_native):  # noqa: SIM117
         with tempfile.TemporaryDirectory(prefix="matrix-d4-two-version-") as tmp:
             base = Path(tmp)
             remote, seed, client = (base / n for n in ("remote.git", "seed", "client"))
@@ -447,6 +503,8 @@ def qualify_published_two_version_upgrade() -> None:
             (observer_dir / "sitecustomize.py").write_text(witness.OBSERVER, encoding="utf-8")
             consumers: dict[str, object] = {}
             evidence["consumers"] = consumers
+            semantic_stages: dict[str, object] = {}
+            evidence["semantic_stages"] = semantic_stages
             causal: dict[str, object] = {}
             evidence["causal_witnesses"] = causal
 
@@ -456,6 +514,8 @@ def qualify_published_two_version_upgrade() -> None:
                 personal("start", settings={"PYTHONPATH": str(observer_dir),
                     "MATRIX_TEST_CONSUMER_REPORT": str(report)})
                 consumers[stage] = witness.consume(report, directory, active_db, release_version)
+                witness.validate_native(consumers[stage].get("native_settings", {}), expected_native)
+                semantic_stages[stage] = {p.name: semantic(p) for p in (db_path, active_db)}
 
             old_activation = personal("activate", old_tag)
             assert f"ACTIVE {old_tag} {old_commit}" in old_activation.stdout
@@ -467,21 +527,25 @@ def qualify_published_two_version_upgrade() -> None:
             # Seed both the current GUI DB and retained annual DB before observed startup.
 
             # Create real v0.1.0 LocalDatabase schema and FK-linked records.
-            seed_script = """
+            # Real released writer APIs, including QA summary and two distinct runs.
+            for database, metric in ((db_path, "1"), (active_db, "2")):
+                run(["uv", "run", "--no-sync", "--locked", "python", "-c", witness.SEED_DATABASE],
+                    cwd=old_dir, env=env | {"MATRIX_TEST_DB": str(database), "MATRIX_TEST_METRIC": metric})
+            python_in(old_dir, """
 import os
-from datetime import UTC, datetime
-from pathlib import Path
-from app.infra.local_database import LocalDatabase, RunRecord, RunMetricRow
 from PySide6.QtCore import QSettings
-db = LocalDatabase(Path(os.environ['MATRIX_TEST_DB']))
-db.initialize()
-now = datetime.now(UTC)
-rec = RunRecord('d4-upgrade-synthetic', now, now, 'synthetic', 'synthetic',
-    'allocate', None, None, '{}', '{}', 1, 1, 0, None, None, 'success', None)
-id_ = db.insert_run(rec)
-db.insert_run_metrics([RunMetricRow(id_, 'D4.synthetic', float(os.environ.get("MATRIX_TEST_METRIC", "1")))])
-db.close_all_connections()
+from app.ui.app_preferences import AppPreferences
 native = QSettings('YourOrganization', 'MentorAllocation')
+layout = QSettings('YourOrg', 'AllocationApp')
+for store, name in ((native, 'YourOrganization/MentorAllocation'), (layout, 'YourOrg/AllocationApp')):
+    assert store.format() == QSettings.Format.NativeFormat and store.scope() == QSettings.Scope.UserScope
+    assert store.fileName().replace(chr(92), '/').lstrip('/').casefold() == ('HKEY_CURRENT_USER/Software/' + name).casefold()
+# These keys are synthetic fixture state, within the disposable runner only.
+AppPreferences().theme = 'dark'
+layout.setFallbacksEnabled(False)
+layout.remove('ui/main_splitter_v2')
+layout.sync()
+assert layout.status() == QSettings.Status.NoError and not layout.contains("ui/main_splitter_v2")
 native.setValue('ci/d4-two-version', 'preserved')
 native.sync()
 assert native.status() == QSettings.Status.NoError
@@ -489,11 +553,7 @@ ini = QSettings(os.environ['MATRIX_TEST_INI'], QSettings.Format.IniFormat)
 ini.setValue('ci/d4-two-version', 'preserved')
 ini.sync()
 assert ini.status() == QSettings.Status.NoError
-"""
-            python_in(old_dir, seed_script)
-            # Same published LocalDatabase API, independently distinguish current DB data.
-            run(["uv", "run", "--no-sync", "--locked", "python", "-c", seed_script],
-                cwd=old_dir, env=env | {"MATRIX_TEST_DB": str(active_db), "MATRIX_TEST_METRIC": "2"})
+""")
             python_in(old_dir, """
 from app.infra.config_flags import UserSettings, save_user_settings
 assert UserSettings().enable_history_metrics is False
@@ -504,12 +564,22 @@ save_user_settings(UserSettings(enable_history_metrics=True))
             expected_settings["d4_user_setting"] = "preserved"
             json_file.write_text(json.dumps(expected_settings), encoding="utf-8")
             baseline = semantic(db_path)
-            assert baseline["integrity"] == "ok" and baseline["foreign_keys"] == []
-            assert baseline["schema"] == 13
-            assert baseline["runs"] == [("d4-upgrade-synthetic", "success")]
-            assert baseline["metrics"] == [("D4.synthetic", 1.0)]
             active_baseline = semantic(active_db)
-            assert active_baseline == baseline | {"metrics": [("D4.synthetic", 2.0)]}
+            witness.validate_seed(baseline, 1.0)
+            witness.validate_seed(active_baseline, 2.0)
+            expected_databases.update({db_path.name: baseline, active_db.name: active_baseline})
+            evidence["semantic_expected"] = copy.deepcopy(expected_databases)
+            # Produce the nondefault layout through the real published application,
+            # then observe its restoration on four separate genuine startups.
+            seed_report = base / "consumer-layout-seed.json"
+            personal("start", settings={"PYTHONPATH": str(observer_dir),
+                "MATRIX_TEST_CONSUMER_REPORT": str(seed_report), "MATRIX_TEST_LAYOUT_SEED": "1"})
+            seed_native = witness.consume(seed_report, old_dir, active_db, "0.1.0")["native_settings"]
+            expected_native.update(diagnostics_ratio=seed_native["diagnostics_ratio"],
+                                   fallback_ratio=seed_native["fallback_ratio"])
+            witness.validate_native(seed_native, expected_native, seed=True)
+            evidence["native_seed"] = seed_native
+            evidence["native_expected"] = copy.deepcopy(expected_native)
             start_observed("baseline", old_dir, "0.1.0")
             passed("BASELINE")
             witness.validate_persistence(semantic, {db_path: baseline, active_db: active_baseline})
@@ -752,6 +822,25 @@ assert ini.value('ci/d4-two-version') == 'preserved'
                 pass
             else:
                 raise AssertionError("Active DB mutation was not detected by persistence oracle")
+            # Original false-green mechanism: remove a different run with FK cascade.
+            # Use SQLite backup, not raw file copy, for disposable controls.
+            for mutation in ("delete", "change"):
+                changed = base / f"nonselected-{mutation}.sqlite"
+                with (closing(sqlite3.connect(f"{active_db.resolve().as_uri()}?mode=ro", uri=True)) as source,
+                      closing(sqlite3.connect(changed)) as target):
+                    source.backup(target)
+                    target.execute("PRAGMA foreign_keys=ON")
+                    if mutation == "delete":
+                        target.execute("DELETE FROM runs WHERE run_uuid='d4-other-synthetic'")
+                    else:
+                        target.execute("UPDATE qa_summary SET count=count+1 WHERE run_id=(SELECT id FROM runs WHERE run_uuid='d4-other-synthetic')")
+                    target.commit()
+                try:
+                    witness.validate_persistence(semantic, {changed: active_baseline})
+                except AssertionError:
+                    pass
+                else:
+                    raise AssertionError(f"Nonselected material {mutation} escaped persistence")
             assert_persisted(new_dir)
             passed("N7")
 

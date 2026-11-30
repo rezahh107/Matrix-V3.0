@@ -54,17 +54,18 @@ jobs:
         shell: cmd
         run: call Matrix-Personal.cmd status
       - name: Real Matrix published-v0.1.0 to candidate Git+uv qualification (Windows)
+        id: d4_qualification
         env:
           MATRIX_EXPECTED_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-          MATRIX_UPGRADE_EVIDENCE_DIR: ${{ runner.temp }}/matrix-d4-two-version
+          MATRIX_UPGRADE_EVIDENCE_DIR: ${{ runner.temp }}/matrix-d4-two-version-${{ github.run_id }}-${{ github.run_attempt }}
         run: uv run --locked python -m tools.ci.probe_personal_release_actual_windows
       - name: Upload D4 two-version evidence, including failure reports
-        if: always()
+        if: always() && steps.d4_qualification.outputs.evidence_dir != ''
         uses: actions/upload-artifact@v4
         with:
           name: matrix-d4-two-version-windows
-          path: ${{ runner.temp }}/matrix-d4-two-version/
-          if-no-files-found: warn
+          path: ${{ steps.d4_qualification.outputs.evidence_dir }}/two-version-upgrade.json
+          if-no-files-found: error
       - name: Reproduce existing scheduled flaky UI smoke
         run: uv run --locked python -m tools.ci.run_flaky_ui_smoke
 
@@ -185,7 +186,7 @@ jobs:
       - name: Focused Linux source and no-clobber regressions
         env:
           PYTHONPATH: ${{ github.workspace }}
-        run: uvx --from pytest==9.1.1 pytest -v -ra --confcutdir=tests/unit tests/unit/test_uv_source_release.py tests/unit/test_personal_release.py tests/unit/test_github_release.py tests/unit/test_github_release_lifecycle.py tests/unit/test_personal_release_actual_probe_reporting.py tests/unit/test_candidate_release_documentation.py
+        run: uv run --locked pytest -v -ra --confcutdir=tests/unit tests/unit/test_uv_source_release.py tests/unit/test_personal_release.py tests/unit/test_github_release.py tests/unit/test_github_release_lifecycle.py tests/unit/test_personal_release_actual_probe_reporting.py tests/unit/test_candidate_release_documentation.py
       - name: Read-only hosted GitHub ZIP/TAR source eligibility and exact-byte check
         shell: bash
         env:

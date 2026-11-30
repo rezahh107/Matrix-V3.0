@@ -118,6 +118,137 @@ def schema_rejection(result: CompletedProcess[str]) -> dict[str, object]:
     return observed
 
 
+# Bounded v13 synthetic history scope: all columns/rows of these populated
+# tables. No changes are permitted within the populated fixture scope.
+# Imported caches and externally selected files are separate; no arbitrary-data
+# recovery claim. Built-in groupcodes and reference/roster metadata are included.
+MATERIAL_COLUMNS = {
+    "schema_meta": ("id", "schema_version", "policy_version", "ssot_version", "created_at"),
+    "runs": ("id", "run_uuid", "started_at", "finished_at", "policy_version", "ssot_version",
+             "entrypoint", "cli_args", "db_path", "input_files_json", "input_hashes_json",
+             "total_students", "total_allocated", "total_unallocated", "history_metrics_json",
+             "qa_summary_json", "status", "message"),
+    "run_metrics": ("id", "run_id", "metric_key", "metric_value"),
+    "qa_summary": ("id", "run_id", "violation_code", "severity", "count"),
+    "trace_snapshots": ("run_id", "trace_json", "summary_json", "history_info_json"),
+    "qa_snapshots": ("run_id", "qa_summary_json", "qa_details_json", "qa_extras_json"),
+    "roster_sources": ("id", "source_type", "file_name", "imported_at", "academic_year"),
+    "year_meta": ("id", "academic_year", "created_at"),
+    "reference_meta": ("table_name", "refreshed_at", "source", "row_count", "version_tag", "source_filename", "imported_at"),
+    "groupcodes": ("group_code", "level", "grade", "track", "is_active", "version_tag", "source_filename", "imported_at"),
+    "schools": ("کد مدرسه", "نام مدرسه", "مرکز گلستان صدرا", "جنسیت", "فعال", "version_tag", "source_filename", "imported_at"),
+}
+
+# Executed by the released worktree's own interpreter and LocalDatabase APIs.
+# The same source is used by local regression tests against candidate APIs.
+SEED_DATABASE = """import os
+from datetime import UTC, datetime
+from pathlib import Path
+from app.infra.local_database import LocalDatabase, RunRecord, RunMetricRow, QaSummaryRow
+import pandas as pd
+path = Path(os.environ['MATRIX_TEST_DB'])
+assert not path.exists(), 'Synthetic DB fixture must be fresh'
+db = LocalDatabase(path, academic_year="1405" if path.name.endswith("1405.sqlite") else None)
+db.initialize()
+now = datetime(2026, 1, 1, tzinfo=UTC)
+base_metric = float(os.environ['MATRIX_TEST_METRIC'])
+for index, uuid in enumerate(('d4-upgrade-synthetic', 'd4-other-synthetic')):
+    total = 1 + index
+    rec = RunRecord(uuid, now, now, 'synthetic', 'synthetic', 'allocate',
+        None, None, '{}', '{}', total, total, 0, None, None, 'success',
+        f'synthetic-{base_metric}-{index}')
+    rid = db.insert_run(rec)
+    db.insert_run_metrics([RunMetricRow(rid, 'D4.synthetic', base_metric + 10 * index)])
+    db.insert_qa_summary([QaSummaryRow(rid, 'D4.synthetic.qa', 'info', total)])
+    frame = pd.DataFrame({"synthetic_value": [total], "synthetic_uuid": [uuid]})
+    db.insert_trace_snapshot(run_id=rid, trace_df=frame)
+    db.insert_qa_snapshot(run_id=rid, qa_summary_df=frame, qa_details_df=frame)
+db.record_roster_source(source_type="students", file_name="synthetic-roster.xlsx", academic_year="1405")
+db.upsert_schools(pd.DataFrame([[900001, "synthetic-school-A", 0, 1, 1, "synthetic-v1", "synthetic-schools.xlsx", "2026-01-01"],
+                              [900002, "synthetic-school-B", 1, 0, 1, "synthetic-v1", "synthetic-schools.xlsx", "2026-01-01"]],
+                             columns=["کد مدرسه", "نام مدرسه", "مرکز گلستان صدرا", "جنسیت", "فعال", "version_tag", "source_filename", "imported_at"]))
+db.record_reference_meta(table_name="schools", source="synthetic", row_count=2,
+                         version_tag="synthetic-v1", source_filename="synthetic-schools.xlsx", imported_at=now)
+db.close_all_connections()
+"""
+
+
+def semantic_database(path: Path) -> dict[str, object]:
+    """Read the complete selected logical scope; do not create or repair the DB."""
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+        tables = {}
+        for name, columns in MATERIAL_COLUMNS.items():
+            info = db.execute(f"PRAGMA table_info({name})").fetchall()
+            key = columns[0]
+            if tuple(row[1] for row in info) != columns:
+                raise AssertionError(f"Unexpected selected schema: {name}")
+            if name == "schools":
+                # Public upsert_schools owns this table and creates a unique index,
+                # rather than preserving the initial empty-table primary key.
+                unique = db.execute("PRAGMA index_list(schools)").fetchall()
+                if not any(row[1] == "idx_schools_code" and row[2] == 1 for row in unique):
+                    raise AssertionError("Missing schools identity index")
+                if [row[2] for row in db.execute("PRAGMA index_info(idx_schools_code)")] != [key]:
+                    raise AssertionError("Wrong schools identity index")
+            elif [row[1] for row in info if row[5]] != [key]:
+                raise AssertionError(f"Unexpected selected primary key: {name}")
+            if name in {"run_metrics", "qa_summary", "trace_snapshots", "qa_snapshots"}:
+                fk = db.execute(f"PRAGMA foreign_key_list({name})").fetchall()
+                if len(fk) != 1 or tuple(fk[0][2:5]) != ("runs", "run_id", "id") or fk[0][6] != "CASCADE":
+                    raise AssertionError(f"Unexpected selected relationship: {name}")
+            # Identifiers are fixed, internal, explicit contract constants.
+            tables[name] = [list(row) for row in db.execute(f'SELECT * FROM {name} ORDER BY "{key}"')]
+        meta = tables["schema_meta"]
+        if len(meta) != 1 or meta[0][0] != 1:
+            raise AssertionError("Unexpected schema metadata identity")
+        uuids = [row[1] for row in tables["runs"]]
+        if len(uuids) != len(set(uuids)) or not all(isinstance(u, str) and u for u in uuids):
+            raise AssertionError("Unexpected run identity")
+        integrity = db.execute("PRAGMA integrity_check").fetchall()
+        if integrity != [("ok",)] or db.execute("PRAGMA foreign_key_check").fetchall():
+            raise AssertionError("Selected database integrity or foreign keys failed")
+    # Preserve the previous selected-run witness for compatibility; the
+    # complete material tables below, not this projection, determine equality.
+    selected = [row for row in tables["runs"] if row[1] == "d4-upgrade-synthetic"]
+    ids = {row[0] for row in selected}
+    return {"integrity": "ok", "foreign_keys": [], "schema": meta[0][1],
+            "runs": [[row[1], row[16]] for row in selected],
+            "metrics": [[row[2], row[3]] for row in tables["run_metrics"] if row[1] in ids],
+            "tables": tables}
+
+
+def validate_seed(data: dict, base_metric: float) -> None:
+    """Check baseline fixture coverage against the explicit independent seed contract."""
+    if data.get("schema") != 13 or data.get("integrity") != "ok" or data.get("foreign_keys") != []:
+        raise AssertionError("Invalid baseline integrity/schema")
+    tables = data["tables"]
+    if set(tables) != set(MATERIAL_COLUMNS) or any(len(tables[name]) != 2 for name in ("runs", "run_metrics", "qa_summary", "trace_snapshots", "qa_snapshots")):
+        raise AssertionError("Incomplete representative seed data")
+    if (len(tables["roster_sources"]) != 1
+            or tables["roster_sources"][0][1:3] != ["students", "synthetic-roster.xlsx"]
+            or tables["roster_sources"][0][4] != "1405"
+            or len(tables["groupcodes"]) != 33
+            or [row[:2] for row in tables["schools"]] != [[900001, "synthetic-school-A"], [900002, "synthetic-school-B"]]
+            or not any(row[0] == "schools" and row[2:6] == ["synthetic", 2, "synthetic-v1", "synthetic-schools.xlsx"]
+                       for row in tables["reference_meta"])
+            or (base_metric == 1.0 and (len(tables["year_meta"]) != 1 or tables["year_meta"][0][1] != "1405"))):
+        raise AssertionError("Incomplete representative roster/reference/year fixture")
+    for index, uuid in enumerate(("d4-upgrade-synthetic", "d4-other-synthetic")):
+        row = tables["runs"][index]
+        rid = row[0]
+        frame = {"columns": ["synthetic_value", "synthetic_uuid"], "index": [0], "data": [[1 + index, uuid]]}
+        traces = [r for r in tables["trace_snapshots"] if r[0] == rid]
+        qa = [r for r in tables["qa_snapshots"] if r[0] == rid]
+        if (len(traces) != 1 or len(qa) != 1 or json.loads(traces[0][1]) != frame
+                or json.loads(qa[0][1]) != frame or json.loads(qa[0][2]) != frame):
+            raise AssertionError("Representative baseline trace/QA snapshot differs from seed")
+        if (row[1] != uuid or row[11:14] != [1 + index, 1 + index, 0]
+                or row[16:] != ["success", f"synthetic-{base_metric}-{index}"]
+                or [r[1:] for r in tables["run_metrics"] if r[1] == rid] != [[rid, "D4.synthetic", base_metric + 10 * index]]
+                or [r[1:] for r in tables["qa_summary"] if r[1] == rid] != [[rid, "D4.synthetic.qa", "info", 1 + index]]):
+            raise AssertionError("Representative baseline fixture differs from the seed contract")
+
+
 def validate_persistence(semantic: Callable[[Path], dict], expected: dict[Path, dict]) -> None:
     for path, data in expected.items():
         if semantic(path) != data:
@@ -152,9 +283,11 @@ def recover_snapshot(snapshot: Path, destination: Path, expected: dict[str, dict
         raise AssertionError("Incomplete or unexpected activation backup")
     destination.mkdir(exist_ok=False)
     recovered = {}
+    backup = {}
     for name, wanted in expected.items():
         original = snapshot / name
-        if semantic(original) != wanted:
+        backup[name] = semantic(original)
+        if backup[name] != wanted:
             raise AssertionError("Backup semantic data differ")
         with (closing(sqlite3.connect(f"{original.resolve().as_uri()}?mode=ro", uri=True)) as src,
               closing(sqlite3.connect(destination / name)) as dest):
@@ -169,14 +302,117 @@ def recover_snapshot(snapshot: Path, destination: Path, expected: dict[str, dict
     (destination / "user_settings.json").write_text(json.dumps(payload), encoding="utf-8")
     assert json.loads((destination / "user_settings.json").read_text(encoding="utf-8")) == settings
     return {"snapshot": snapshot.name, "files": sorted(files), "completion_marker": True,
-            "recovered": recovered, "settings": payload}
+            "backup": backup, "recovered": recovered, "settings": payload}
 
 
+# Windows-only observation uses the real application and native QSettings.
+# The probe supplies a separate expected layout ratio captured in the seeding launch.
+NATIVE_NAMESPACES = ("YourOrganization/MentorAllocation", "YourOrg/AllocationApp")
+
+
+def validate_native(value: dict, expected: dict, *, seed: bool = False) -> None:
+    if (not isinstance(value, dict) or value.get("namespaces") != list(NATIVE_NAMESPACES)
+            or value.get("native") is not True or value.get("theme_preference") != "dark"
+            or value.get("theme_mode") != "dark" or value.get("palette_window") != "#191b1d"
+            or value.get("diagnostics_visible") is not True
+            or value.get("saved_layout") is not (not seed)
+            or (seed and (value.get("layout_written") is not True
+                          or value.get("fallback_ratio") != expected.get("fallback_ratio")))):
+        raise AssertionError("Missing or ineffective native settings consumer observation")
+    ratio = value.get("diagnostics_ratio")
+    wanted = expected.get("diagnostics_ratio")
+    fallback = expected.get("fallback_ratio")
+    if (type(ratio) not in (int, float) or type(wanted) not in (int, float)
+            or type(fallback) not in (int, float) or not 0 < ratio < 1
+            or not 0 < wanted < 1 or not 0 < fallback < 1
+            or abs(wanted - fallback) < 0.15 or abs(ratio - wanted) > 0.08
+            or abs(ratio - fallback) < 0.10):
+        raise AssertionError("Diagnostics layout is not the independently seeded nondefault layout")
+
+
+# Use an actual application launch for both producing and consuming the layout.
+# Do not substitute a splitter, preference reader or window.
 # Loaded ONLY into the real `python -m app.main` child of the disposable CMD start.
 # Observe the actual main() return frame; no replacement window or DB selection.
 OBSERVER = '''import json, os, sys
 from pathlib import Path
 if sys.orig_argv[-2:] == ["-m", "app.main"] and os.environ.get("MATRIX_TEST_CONSUMER_REPORT"):
+    native = {}
+    scheduled = False
+    def trace(frame, event, arg):
+        global scheduled
+        if (frame.f_code.co_name != "main" or
+                Path(frame.f_code.co_filename).resolve() != Path.cwd() / "app" / "main.py"):
+            return None
+        if event == "line" and not scheduled:
+            window = frame.f_locals.get("window")
+            if window is not None and window.isVisible():
+                from PySide6.QtCore import QTimer
+                scheduled = True
+                QTimer.singleShot(0, lambda: guarded(inspect_settings, window))
+                sys.settrace(None)
+        return trace
+    def guarded(callback, *args):
+        try:
+            callback(*args)
+        except Exception as exc:
+            native.clear()
+            native["failure"] = type(exc).__name__ + ": " + str(exc)
+            print("Native settings witness failed: " + native["failure"], file=sys.stderr)
+    def inspect_settings(window):
+        from PySide6.QtCore import QByteArray, QSettings, QTimer
+        from PySide6.QtGui import QPalette
+        from PySide6.QtWidgets import QApplication
+        explicit = QSettings("YourOrganization", "MentorAllocation")
+        implicit = QSettings()
+        def namespace(settings, org, app):
+            expected = ("HKEY_CURRENT_USER/Software/" + org + "/" + app).casefold()
+            return (settings.format() == QSettings.Format.NativeFormat
+                    and settings.scope() == QSettings.Scope.UserScope
+                    and settings.fileName().replace(chr(92), "/").lstrip("/").casefold() == expected)
+        assert namespace(explicit, "YourOrganization", "MentorAllocation")
+        assert namespace(implicit, "YourOrg", "AllocationApp")
+        implicit.setFallbacksEnabled(False)
+        explicit.setFallbacksEnabled(False)
+        assert explicit.value("ui/theme") == "dark"
+        seed = os.environ.get("MATRIX_TEST_LAYOUT_SEED") == "1"
+        window.resize(1440, 1200)  # Same disposable viewport for every observation.
+        saved = implicit.value("ui/main_splitter_v2")
+        assert not window.diagnostics_expanded()
+        assert window._diagnostics_toggle is not None
+        window._diagnostics_toggle.click()
+        def ratio():
+            sizes = window._splitter.sizes()
+            assert len(sizes) == 2 and min(sizes) > 0
+            assert window._diagnostics_pane.isVisible() and window.diagnostics_expanded()
+            return sizes[1] / sum(sizes)
+        def capture():
+            if seed:
+                assert saved is None
+                fallback = ratio()
+                total = sum(window._splitter.sizes())
+                window._splitter.setSizes([round(total * 0.45), round(total * 0.55)])
+                QTimer.singleShot(100, lambda: guarded(finish, fallback))
+            else:
+                assert isinstance(saved, QByteArray) and not saved.isEmpty()
+                finish(None)
+        def finish(fallback):
+            native.update({"namespaces": ["YourOrganization/MentorAllocation", "YourOrg/AllocationApp"],
+                "native": True, "theme_preference": window._prefs.theme,
+                "theme_mode": window._theme.mode,
+                "palette_window": QApplication.instance().palette().color(QPalette.ColorRole.Window).name(),
+                "diagnostics_visible": window._diagnostics_pane.isVisible(),
+                "diagnostics_ratio": ratio(), "saved_layout": not seed})
+            if seed:
+                native["fallback_ratio"] = fallback
+                # The genuine application collapse action persists the layout.
+                window._diagnostics_toggle.click()
+                implicit.sync()
+                saved_after = implicit.value("ui/main_splitter_v2")
+                assert isinstance(saved_after, QByteArray) and not saved_after.isEmpty()
+                assert implicit.status() == QSettings.Status.NoError
+                native["layout_written"] = True
+        QTimer.singleShot(100, lambda: guarded(capture))
     def observe(frame, event, result):
         if (event != "return" or frame.f_code.co_name != "main"
                 or Path(frame.f_code.co_filename).resolve() != Path.cwd() / "app" / "main.py"):
@@ -190,15 +426,25 @@ if sys.orig_argv[-2:] == ["-m", "app.main"] and os.environ.get("MATRIX_TEST_CONS
         if row is None:
             return
         metrics = db.fetch_metrics_for_run(row["id"])
+        all_runs = sorted(db.fetch_runs(), key=lambda value: value["id"])
+        material_rows = {"runs": [list(r) for r in all_runs],
+            "run_metrics": [list(m) for m in sorted(
+                (m for r in all_runs for m in db.fetch_metrics_for_run(r["id"])),
+                key=lambda value: value["id"])],
+            "qa_summary": [list(q) for q in sorted(
+                (q for r in all_runs for q in db.fetch_qa_summary(r["id"])),
+                key=lambda value: value["id"])]}
         witness = {"database": str(db.path.resolve()), "source": str(Path.cwd().resolve()),
                    "version": frame.f_globals["__version__"], "exit_code": result,
                    "schema": db.get_schema_version(), "run": [row["run_uuid"], row["status"]],
                    "metrics": [[m["metric_key"], m["metric_value"]] for m in metrics],
                    "setting": window._user_settings.enable_history_metrics,
-                   "consumer": type(window).__module__}
+                   "consumer": type(window).__module__, "material_rows": material_rows,
+                   "native_settings": native}
         db.close_all_connections()
         Path(os.environ["MATRIX_TEST_CONSUMER_REPORT"]).write_text(json.dumps(witness), encoding="utf-8")
     sys.setprofile(observe)
+    sys.settrace(trace)
 '''
 
 
@@ -270,6 +516,47 @@ def validate_case_witness(case: str, evidence: dict) -> None:
                     or json.loads(json.dumps(data.get("metrics"))) != [["D4.synthetic", metric]]):
                 raise AssertionError("Invalid recovered semantic evidence")
 
+
+
+def validate_material_case(case: str, evidence: dict, expected: dict[str, dict]) -> None:
+    """Validate selected data against baseline observations kept outside the report."""
+    if case not in STAGES and case not in {"PERSISTED_BASELINE", "RECOVERY"}:
+        return
+    if set(expected) != DB_NAMES:
+        raise AssertionError("Missing independent semantic baseline")
+    for name, value in expected.items():
+        validate_seed(value, 2.0 if name == "smart_alloc_current.sqlite" else 1.0)
+    if evidence.get("semantic_expected") != expected:
+        raise AssertionError("Report semantic baseline differs from independent observation")
+    stages = STAGES.get(case, ()) if case != "PERSISTED_BASELINE" else ("baseline",)
+    current = expected["smart_alloc_current.sqlite"]["tables"]
+    for stage in stages:
+        actual = evidence.get("semantic_stages", {}).get(stage)
+        consumer = evidence.get("consumers", {}).get(stage, {})
+        if actual != expected or consumer.get("material_rows") != {k: current[k] for k in ("runs", "run_metrics", "qa_summary")}:
+            raise AssertionError(f"Incomplete or changed material data at {stage}")
+    if case == "RECOVERY":
+        value = evidence.get("recovery", {})
+        if value.get("backup") != expected or value.get("recovered") != expected:
+            raise AssertionError("Completed backup or recovered data differs from baseline")
+
+
+def validate_backup_consistency(evidence: dict) -> None:
+    """Cross-case N6/RECOVERY relation at the final qualification boundary."""
+    partial = evidence.get("causal_witnesses", {}).get("N6", {})
+    complete = evidence.get("recovery", {})
+    before, after = complete.get("before"), complete.get("after")
+    failed, recovered = partial.get("partial_snapshot"), complete.get("snapshot")
+    inventory_name = re.compile(r"\d{8}T\d{12}Z_(?:initial_to_v0\.1\.0|v0\.1\.0_to_v0\.2\.0)\Z")
+    for values in (before, after):
+        if (not isinstance(values, list) or not all(isinstance(v, str) and inventory_name.fullmatch(v) for v in values)
+                or len(set(values)) != len(values)):
+            raise AssertionError("Malformed backup inventory")
+    if (not isinstance(failed, str) or not isinstance(recovered, str) or failed == recovered
+            or failed not in before or failed not in after or recovered in before
+            or set(after) != set(before) | {recovered}
+            or partial.get("completion_marker") is not False or complete.get("completion_marker") is not True):
+        raise AssertionError("Contradictory partial/completed backup evidence")
 
 
 def validate_cause_facts(variant: str, value: dict, evidence: dict) -> None:
