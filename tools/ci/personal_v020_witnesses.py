@@ -148,7 +148,7 @@ from app.infra.local_database import LocalDatabase, RunRecord, RunMetricRow, QaS
 import pandas as pd
 path = Path(os.environ['MATRIX_TEST_DB'])
 assert not path.exists(), 'Synthetic DB fixture must be fresh'
-db = LocalDatabase(path, academic_year="1405" if path.name.endswith("1405.sqlite") else None)
+db = LocalDatabase(path, academic_year="1405" if path.name.endswith("1405.sqlite") else "current")
 db.initialize()
 now = datetime(2026, 1, 1, tzinfo=UTC)
 base_metric = float(os.environ['MATRIX_TEST_METRIC'])
@@ -231,7 +231,8 @@ def validate_seed(data: dict, base_metric: float) -> None:
             or [row[:2] for row in tables["schools"]] != [[900001, "synthetic-school-A"], [900002, "synthetic-school-B"]]
             or not any(row[0] == "schools" and row[2:6] == ["synthetic", 2, "synthetic-v1", "synthetic-schools.xlsx"]
                        for row in tables["reference_meta"])
-            or (base_metric == 1.0 and (len(tables["year_meta"]) != 1 or tables["year_meta"][0][1] != "1405"))):
+            or len(tables["year_meta"]) != 1
+            or tables["year_meta"][0][1] != ("1405" if base_metric == 1.0 else "current")):
         raise AssertionError("Incomplete representative roster/reference/year fixture")
     for index, uuid in enumerate(("d4-upgrade-synthetic", "d4-other-synthetic")):
         row = tables["runs"][index]

@@ -15,15 +15,15 @@ from unittest.mock import patch
 
 import pytest
 
-from tools.ci import personal_v020_witnesses as witness
-from tools.ci import probe_personal_release_actual_windows as probe
+from tools.ci import (
+    personal_v020_witnesses as witness,
+    probe_personal_release_actual_windows as probe,
+)
 from tools.ci.probe_personal_release_actual_windows import (
     _n2_rejection_witness,
     _record_two_version_evidence,
-    _register_v020_case,
-)
-from tools.ci.probe_personal_release_actual_windows import (
     _record_v020_qualification as _actual_record_v020_qualification,
+    _register_v020_case,
 )
 
 
@@ -351,7 +351,7 @@ def _data(metric: float) -> dict[str, object]:
     tables = {"schema_meta": [[1, 13, "1.0.3", "1.0.2", stamp]], "runs": runs,
               "run_metrics": metrics, "qa_summary": summaries, "trace_snapshots": traces,
               "qa_snapshots": qa, "roster_sources": [[1, "students", "synthetic-roster.xlsx", stamp, "1405"]],
-              "year_meta": [[1, "1405", stamp]] if metric == 1.0 else [],
+              "year_meta": [[1, "1405" if metric == 1.0 else "current", stamp]],
               "reference_meta": [["groupcodes", stamp, "builtin:ssot", 33, "builtin:ssot", None, None],
                                  ["schools", stamp, "synthetic", 2, "synthetic-v1", "synthetic-schools.xlsx", stamp]],
               "groupcodes": [[n, "synthetic", 1, "synthetic", 1, None, None, None] for n in range(1, 34)],
@@ -821,3 +821,15 @@ def test_003_future_version_rejected(monkeypatch) -> None:
     monkeypatch.setattr(probe, "select_candidate_identity", lambda root: ("0.3.0", "3.11", "v0.3.0"))
     with pytest.raises(AssertionError):
         probe.qualify_published_two_version_upgrade()
+
+
+def test_019_current_year_metadata_survives_actual_open(tmp_path: Path) -> None:
+    # MainWindow opens the Current DB through YearDatabaseManager.open_year.
+    from app.infra.year_database_manager import YearDatabaseManager
+
+    path = tmp_path / "smart_alloc_current.sqlite"
+    baseline = _sqlite(path, 2.0)
+    assert baseline["tables"]["year_meta"][0][1] == "current"
+    db = YearDatabaseManager(tmp_path).open_year("current")
+    db.close_all_connections()
+    witness.validate_persistence(witness.semantic_database, {path: baseline})
