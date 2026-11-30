@@ -406,7 +406,7 @@ def status(repo: Path) -> None:
     state = read_state(state_file)
     if state["current"]:
         verify_record(repo, state["current"], clean=False)
-    print(json.dumps(state, indent=2))
+    print(json.dumps(state, indent=2), flush=True)
 
 
 def start(repo: Path) -> None:
@@ -467,5 +467,23 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def cli() -> int:
+    code = main()
+    # CPython may replace a chosen exit code with 120 if a failed buffered
+    # stream raises again at interpreter shutdown. Only at the actual CLI
+    # process boundary, redirect a failed descriptor to the null device.
+    # Never change the streams of an importing caller of main().
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            with suppress(OSError, ValueError):
+                with open(os.devnull, "w") as sink:
+                    os.dup2(sink.fileno(), stream.fileno())
+    return code
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(cli())

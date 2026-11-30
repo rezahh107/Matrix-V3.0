@@ -461,7 +461,7 @@ def test_candidate_version_selection_rejects_incompatible_python_pin(tmp_path: P
 @pytest.mark.parametrize("fault", [
     "precommit", "replace", "output", "lock", "dual", "temp",
     "interrupt-before", "interrupt-after", "interrupt-output", "interrupt-lock",
-    "indeterminate",
+    "indeterminate", "indeterminate-after", "interrupt-preparation",
 ])
 def test_matrix19_selection_lifecycle(checkout: Path, fake_uv, monkeypatch, capsys,
                                       operation: str, fault: str) -> None:
@@ -491,8 +491,10 @@ def test_matrix19_selection_lifecycle(checkout: Path, fake_uv, monkeypatch, caps
     original_read = release.read_state
 
     def command(args, *, cwd, capture=True):
-        if args[0] == "uv" and fault in {"precommit", "dual"}:
+        if args[0] == "uv" and fault in {"precommit", "dual", "interrupt-preparation"}:
             reached.append("primary")
+            if fault == "interrupt-preparation":
+                raise KeyboardInterrupt("injected preparation interruption")
             raise release.ReleaseError("injected primary")
         return original_command(args, cwd=cwd, capture=capture)
 
@@ -503,7 +505,7 @@ def test_matrix19_selection_lifecycle(checkout: Path, fake_uv, monkeypatch, caps
                 if fault in {"interrupt-before", "indeterminate"}:
                     raise KeyboardInterrupt("injected replacement interruption")
                 raise OSError("injected replacement")
-            if fault == "interrupt-after":
+            if fault in {"interrupt-after", "indeterminate-after"}:
                 original_replace(src, dst, *args, **kwargs)
                 reached.append("replace")
                 raise KeyboardInterrupt("injected after replacement")
@@ -534,7 +536,7 @@ def test_matrix19_selection_lifecycle(checkout: Path, fake_uv, monkeypatch, caps
         return original_unlink(path, *args, **kwargs)
 
     def read(path):
-        if fault == "indeterminate" and "replace" in reached:
+        if fault in {"indeterminate", "indeterminate-after"} and "replace" in reached:
             reached.append("reconcile")
             raise OSError("injected reconciliation failure")
         return original_read(path)
@@ -549,23 +551,25 @@ def test_matrix19_selection_lifecycle(checkout: Path, fake_uv, monkeypatch, caps
         m.setattr(release, "print", output, raising=False)
         code = release.main(argv)
     captured = capsys.readouterr()
-    committed = fault in {"output", "lock", "interrupt-after", "interrupt-output", "interrupt-lock"}
+    committed = fault in {"output", "lock", "interrupt-after", "interrupt-output", "interrupt-lock", "indeterminate-after"}
     expected_reach = {
         "precommit": ["primary"], "replace": ["replace"], "output": ["output"],
         "lock": ["lock"], "dual": ["primary", "lock"], "temp": ["replace", "temp"],
         "interrupt-before": ["replace"], "interrupt-after": ["replace"],
         "interrupt-output": ["output"], "interrupt-lock": ["lock"],
         "indeterminate": ["replace", "reconcile"],
+        "indeterminate-after": ["replace", "reconcile"],
+        "interrupt-preparation": ["primary"],
     }[fault]
     assert reached == expected_reach
     after = _state(checkout)
     assert after == (expected if committed else before)
-    assert code == (3 if fault == "indeterminate" else 2 if committed else 1)
-    if committed:
-        assert "COMMITTED DEGRADED" in captured.err
-    elif fault == "indeterminate":
+    assert code == (3 if fault.startswith("indeterminate") else 2 if committed else 1)
+    if fault.startswith("indeterminate"):
         assert "INDETERMINATE" in captured.err
         assert "reconciliation failure" in captured.err
+    elif committed:
+        assert "COMMITTED DEGRADED" in captured.err
     else:
         assert "PERSONAL RELEASE FAILED" in captured.err
     if fault == "dual":
@@ -573,12 +577,14 @@ def test_matrix19_selection_lifecycle(checkout: Path, fake_uv, monkeypatch, caps
     if fault == "temp":
         assert "injected replacement" in captured.err and "injected temp cleanup" in captured.err
         assert len(list(control.glob(".state-*.tmp"))) == 1
-    locked = fault in {"lock", "dual", "interrupt-lock", "indeterminate"}
+    locked = fault in {"lock", "dual", "interrupt-lock", "indeterminate", "indeterminate-after"}
     assert marker.is_dir() == locked
     backups = sorted(p.name for p in (control / "backups").iterdir())
     assert all((control / "backups" / name / "README.txt").is_file() for name in backups)
     if locked:
         assert release.main(argv) == 1
+        assert marker.is_dir() and _state(checkout) == after
+        assert release.main(["--repo", str(checkout), "start"]) == 1
         assert marker.is_dir() and _state(checkout) == after
         # Fixture-only legitimate recovery after the operation has ended and
         # authoritative state is independently readable.
@@ -732,3 +738,50 @@ Path.read_text = read_fault
     print("MATRIX19 Windows CMD exit evidence", unknown.returncode, blocked.returncode,
           degraded.returncode, retry.returncode, status.returncode,
           unknown.stderr, degraded.stderr, retry.stderr)
+
+
+def test_matrix19_real_closed_stdout_process(checkout: Path, fake_uv, tmp_path: Path) -> None:
+    """A real closed pipe must not turn a known committed exit into Python exit 120."""
+    release.activate(checkout, "v1.0.0")
+    before = _state(checkout)
+    root = Path(__file__).resolve().parents[2]
+    target_sha = _git(checkout, "rev-parse", "v1.1.0^{commit}")
+    # The child performs real controller/Git/SQLite operations; uv alone is
+    # simulated, like the existing synthetic test fixture. The pipe is real.
+    script = """
+import runpy
+import subprocess
+import sys
+from pathlib import Path
+
+real_run = subprocess.run
+def synthetic_uv(args, *a, **kw):
+    if args[0] == "uv":
+        if args[1] == "sync":
+            (Path(kw["cwd"]) / ".venv").mkdir(exist_ok=True)
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+    return real_run(args, *a, **kw)
+
+subprocess.run = synthetic_uv
+sys.stdin.readline()  # Parent has closed the read end before permitting work.
+sys.argv = ["personal_release", "--repo", sys.argv[1], "activate", "v1.1.0"]
+runpy.run_module("tools.personal_release", run_name="__main__")
+"""
+    stderr = tmp_path / "matrix19-closed-stdout.stderr"
+    with stderr.open("wb") as diagnostics:
+        with subprocess.Popen([sys.executable, "-c", script, str(checkout)], cwd=root,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=diagnostics) as child:
+            assert child.stdout is not None and child.stdin is not None
+            child.stdout.close()
+            child.stdin.write(b"go\n")
+            child.stdin.close()
+            code = child.wait(timeout=90)
+    err = stderr.read_text(encoding="utf-8", errors="replace")
+    after = _state(checkout)
+    assert after["current"]["sha"] == target_sha
+    assert after["current"]["tag"] == "v1.1.0"
+    assert after["previous"] == before["current"]
+    assert code == 2 and "COMMITTED DEGRADED" in err
+    assert not (checkout / ".matrix-personal" / ".operation-lock").exists()
+    print("MATRIX19 closed stdout actual OS exit", code, "before", before, "after", after, err)
