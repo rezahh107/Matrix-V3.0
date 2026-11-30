@@ -768,15 +768,17 @@ sys.argv = ["personal_release", "--repo", sys.argv[1], "activate", "v1.1.0"]
 runpy.run_module("tools.personal_release", run_name="__main__")
 """
     stderr = tmp_path / "matrix19-closed-stdout.stderr"
-    with stderr.open("wb") as diagnostics:
-        with subprocess.Popen([sys.executable, "-c", script, str(checkout)], cwd=root,
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=diagnostics) as child:
-            assert child.stdout is not None and child.stdin is not None
-            child.stdout.close()
-            child.stdin.write(b"go\n")
-            child.stdin.close()
-            code = child.wait(timeout=90)
+    with (
+        stderr.open("wb") as diagnostics,
+        subprocess.Popen([sys.executable, "-c", script, str(checkout)], cwd=root,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=diagnostics) as child,
+    ):
+        assert child.stdout is not None and child.stdin is not None
+        child.stdout.close()
+        child.stdin.write(b"go\n")
+        child.stdin.close()
+        code = child.wait(timeout=90)
     err = stderr.read_text(encoding="utf-8", errors="replace")
     after = _state(checkout)
     assert after["current"]["sha"] == target_sha

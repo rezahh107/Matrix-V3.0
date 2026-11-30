@@ -479,9 +479,8 @@ def cli() -> int:
         try:
             stream.flush()
         except (OSError, ValueError):
-            with suppress(OSError, ValueError):
-                with open(os.devnull, "w") as sink:
-                    os.dup2(sink.fileno(), stream.fileno())
+            with suppress(OSError, ValueError), open(os.devnull, "w") as sink:
+                os.dup2(sink.fileno(), stream.fileno())
     return code
 
 
