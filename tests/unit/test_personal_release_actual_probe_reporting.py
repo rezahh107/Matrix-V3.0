@@ -20,8 +20,10 @@ from tools.ci import probe_personal_release_actual_windows as probe
 from tools.ci.probe_personal_release_actual_windows import (
     _n2_rejection_witness,
     _record_two_version_evidence,
-    _record_v020_qualification as _actual_record_v020_qualification,
     _register_v020_case,
+)
+from tools.ci.probe_personal_release_actual_windows import (
+    _record_v020_qualification as _actual_record_v020_qualification,
 )
 
 
@@ -751,9 +753,11 @@ def test_rev03_final_boundary(tmp_path: Path, mutation: str) -> None:
             pass
         assert _saved(tmp_path)["conclusion"] == "PASS"
     else:
-        with pytest.raises(AssertionError, match="Qualification report identity" if mutation.startswith("wrong_") and mutation not in {"wrong_namespace", "wrong_preference", "wrong_palette"} or mutation == "missing_scenario" else None):
-            with _record_v020_qualification(report, tmp_path):
-                pass
+        match = ("Qualification report identity" if (mutation.startswith("wrong_")
+                 and mutation not in {"wrong_namespace", "wrong_preference", "wrong_palette"}
+                 or mutation == "missing_scenario") else None)
+        with pytest.raises(AssertionError, match=match), _record_v020_qualification(report, tmp_path):
+            pass
         assert _saved(tmp_path)["conclusion"] == "FAIL"
 
 
@@ -779,7 +783,8 @@ def test_020_operation_and_publication_failures(tmp_path: Path, monkeypatch, pri
     elif publication:
         with pytest.raises(PermissionError):
             operation()
-    else: operation()
+    else:
+        operation()
     assert not list(tmp_path.glob("*.tmp"))
     if publication:
         assert not target.exists()
