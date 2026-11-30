@@ -20,11 +20,20 @@ from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NoReturn
 
 from tools.ci.qualify_uv_source import validate_version_identity
 
 TAG_PATTERN = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\Z")
 RECORD_PATTERN = re.compile(r"v\d+\.\d+\.\d+--[a-f0-9]{12}\Z")
+
+
+class ReleaseArgumentParser(argparse.ArgumentParser):
+    """Keep invocation rejection separate from committed-degraded selection."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(4, f"{self.prog}: error: {message}\n")
 
 
 class ReleaseError(RuntimeError):
@@ -431,20 +440,20 @@ def _start_locked(repo: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = ReleaseArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("operation", choices=("activate", "rollback", "status", "start"))
     parser.add_argument("version", nargs="?")
     args = parser.parse_args(argv)
+    if args.operation == "activate" and args.version is None:
+        parser.error("An explicit approved version is required")
+    if args.operation != "activate" and args.version is not None:
+        parser.error("Unexpected version argument")
     repo = args.repo.resolve()
     try:
         if args.operation == "activate":
-            if args.version is None:
-                raise ReleaseError("An explicit approved version is required")
             activate(repo, args.version)
         else:
-            if args.version is not None:
-                raise ReleaseError("Unexpected version argument")
             {"rollback": rollback, "status": status, "start": start}[args.operation](repo)
     except (Exception, KeyboardInterrupt) as exc:
         if isinstance(exc, SelectionOutcomeError):

@@ -787,3 +787,118 @@ runpy.run_module("tools.personal_release", run_name="__main__")
     assert code == 2 and "COMMITTED DEGRADED" in err
     assert not (checkout / ".matrix-personal" / ".operation-lock").exists()
     print("MATRIX19 closed stdout actual OS exit", code, "before", before, "after", after, err)
+
+
+def _matrix19_tree_snapshot(root: Path) -> dict[str, bytes | None]:
+    """Independent snapshot of the small disposable fixture, not classifier output."""
+    return {
+        str(path.relative_to(root)): path.read_bytes() if path.is_file() else None
+        for path in sorted(root.rglob("*"))
+    }
+
+
+@pytest.mark.parametrize("wrapper", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(
+        sys.platform != "win32", reason="Actual Windows CMD process boundary")),
+])
+def test_matrix19_cli_syntax_nonmutating(
+    checkout: Path, fake_uv, tmp_path: Path, wrapper: bool,
+) -> None:
+    """Exercise actual helper/CMD process, not only in-process argparse."""
+    import os
+
+    release.activate(checkout, "v1.0.0")
+    release.activate(checkout, "v1.1.0")
+    before = _state(checkout)
+    root = Path(__file__).resolve().parents[2]
+    home = Path.home() / ".smart_alloc"
+    snapshot = _matrix19_tree_snapshot(checkout)
+    personal = _matrix19_tree_snapshot(home)
+    observer = tmp_path / "syntax_observer"
+    observer.mkdir()
+    witness = tmp_path / "syntax_witness.txt"
+    (observer / "sitecustomize.py").write_text(
+        """
+import os
+import sys
+from pathlib import Path
+
+witness = Path(os.environ["MATRIX19_SYNTAX_WITNESS"])
+def record(message):
+    with witness.open("a", encoding="utf-8") as stream:
+        stream.write(message + "\\n")
+
+def audit(event, args):
+    if event in {"subprocess.Popen", "os.mkdir", "os.rmdir", "os.rename", "os.remove"}:
+        record(event)
+
+record("observer-ready")
+sys.addaudithook(audit)
+""",
+        encoding="utf-8",
+    )
+    env = os.environ.copy() | {
+        "PYTHONPATH": str(observer),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "MATRIX19_SYNTAX_WITNESS": str(witness),
+    }
+    command = (["cmd.exe", "/d", "/c", "call", "Matrix-Personal.cmd"]
+               if wrapper else [sys.executable, "-m", "tools.personal_release"])
+    cases = [
+        (["activate", "v1.0.0", "extra"], 4, "unrecognized arguments"),
+        (["rollback", "--unknown"], 4, "unrecognized arguments"),
+        (["activate"], 4, "An explicit approved version is required"),
+        (["rollback", "v1.0.0"], 4, "Unexpected version argument"),
+        (["--help"], 0, "usage:"),
+    ]
+    for argv, expected, diagnostic in cases:
+        witness.write_text("", encoding="utf-8")
+        result = subprocess.run(
+            [*command, "--repo", str(checkout), *argv], cwd=root, env=env,
+            text=True, capture_output=True, check=False, timeout=90,
+        )
+        assert result.returncode == expected, (argv, result.stdout, result.stderr)
+        output = result.stderr if expected else result.stdout
+        assert diagnostic in output and "usage:" in output
+        # The child observer must execute and detect even transient lock/command actions.
+        events = witness.read_text(encoding="utf-8").splitlines()
+        assert events and set(events) == {"observer-ready"}, events
+        assert _state(checkout) == before
+        assert _matrix19_tree_snapshot(checkout) == snapshot
+        assert _matrix19_tree_snapshot(home) == personal
+        print("MATRIX19 syntax process", wrapper, argv, result.returncode, output)
+
+
+def test_matrix19_already_selected_degraded(
+    checkout: Path, fake_uv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    events, _ = fake_uv
+    release.activate(checkout, "v1.0.0")
+    release.activate(checkout, "v1.1.0")
+    before = _state(checkout)
+    control = checkout / ".matrix-personal"
+    snapshot = _matrix19_tree_snapshot(control)
+    preparation = list(events)
+    reached: list[str] = []
+
+    def fail_output(*args, **kwargs):
+        if args and args[0] == "Already active:":
+            reached.append("already-selected-output")
+            raise OSError("injected already-selected output failure")
+        print(*args, **kwargs)
+
+    capsys.readouterr()
+    with monkeypatch.context() as patch:
+        patch.setattr(release, "print", fail_output, raising=False)
+        code = release.main(["--repo", str(checkout), "activate", "v1.1.0"])
+    err = capsys.readouterr().err
+    assert reached == ["already-selected-output"]
+    assert code == 2 and "ALREADY SELECTED, DEGRADED" in err
+    assert "injected already-selected output failure" in err
+    assert _state(checkout) == before
+    assert _matrix19_tree_snapshot(control) == snapshot
+    assert events == preparation
+    assert release.main(["--repo", str(checkout), "activate", "v1.1.0"]) == 0
+    assert _state(checkout) == before and events == preparation
+    assert _matrix19_tree_snapshot(control) == snapshot
