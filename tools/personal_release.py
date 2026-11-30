@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -27,7 +28,57 @@ RECORD_PATTERN = re.compile(r"v\d+\.\d+\.\d+--[a-f0-9]{12}\Z")
 
 
 class ReleaseError(RuntimeError):
-    """Fail closed, preserving the previously selected worktree."""
+    """Release command failure."""
+
+
+class SelectionOutcomeError(ReleaseError):
+    """A committed/degraded or indeterminate selection result."""
+
+    def __init__(self, message: str, exit_code: int) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+class ApplicationExitError(ReleaseError):
+    def __init__(self, returncode: int) -> None:
+        super().__init__(f"Application returned nonzero exit status {returncode}")
+        self.returncode = returncode
+
+
+@dataclass
+class SelectionPhase:
+    # In-memory only; persisted state and existing lock remain authoritative.
+    outcome: str = "precommit"
+
+
+def secondary_error(primary: BaseException, context: str, secondary: BaseException) -> None:
+    primary.add_note(f"{context}: {secondary}")
+    for note in getattr(secondary, "__notes__", ()):
+        primary.add_note(note)
+
+
+@contextmanager
+def selection_operation(repo: Path):
+    phase = SelectionPhase()
+    try:
+        with operation_guard(repo, phase=phase):
+            yield phase
+    except (Exception, KeyboardInterrupt) as exc:
+        if phase.outcome in {"committed", "already-selected", "indeterminate"}:
+            if phase.outcome == "indeterminate":
+                message = "INDETERMINATE: inspect status and reconcile selection before any mutation"
+                code = 3
+            elif phase.outcome == "already-selected":
+                message = "ALREADY SELECTED, DEGRADED: inspect status and resolve ancillary failure"
+                code = 2
+            else:
+                message = "COMMITTED DEGRADED: inspect status; do not blindly repeat the operation"
+                code = 2
+            error = SelectionOutcomeError(f"{message}: {exc}", code)
+            for note in getattr(exc, "__notes__", ()):
+                error.add_note(note)
+            raise error from exc
+        raise
 
 
 def command(args: list[str], *, cwd: Path, capture: bool = True) -> str:
@@ -91,7 +142,7 @@ def paths(repo: Path) -> tuple[Path, Path]:
 
 
 @contextmanager
-def operation_guard(repo: Path):
+def operation_guard(repo: Path, *, phase: SelectionPhase | None = None):
     """Exclude overlapping activate, rollback and start operations.
 
     A crashed process may leave the lock directory behind. Deliberately do not
@@ -109,10 +160,24 @@ def operation_guard(repo: Path):
             "Close Matrix, verify no helper is running, then inspect "
             ".matrix-personal/.operation-lock before removing it manually."
         ) from exc
+    primary: BaseException | None = None
     try:
         yield
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
-        marker.rmdir()
+        if phase is not None and phase.outcome == "indeterminate":
+            if primary is not None:
+                primary.add_note("Operation lock retained pending authoritative reconciliation")
+        else:
+            try:
+                marker.rmdir()
+            except BaseException as cleanup:
+                if primary is None:
+                    cleanup.add_note("Operation-lock cleanup failed; inspect lock before retry")
+                    raise
+                secondary_error(primary, "Operation-lock cleanup failed; inspect lock", cleanup)
 
 
 def validate_release_record(record: object) -> None:
@@ -190,19 +255,44 @@ def verify_record(repo: Path, record: dict, *, clean: bool = True) -> Path:
     return target
 
 
-def atomic_state(path: Path, state: dict) -> None:
+def atomic_state(path: Path, state: dict, *, before: dict, phase: SelectionPhase) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, filename = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=path.parent)
+    primary: BaseException | None = None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(state, stream, indent=2)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(filename, path)
+        # Mark uncertainty BEFORE entering the replacement boundary. A signal
+        # or an exception may arrive after replacement but before it returns.
+        phase.outcome = "indeterminate"
+        try:
+            os.replace(filename, path)
+            phase.outcome = "committed"
+        except BaseException as replacement:
+            try:
+                observed = read_state(path)
+                if observed == state:
+                    phase.outcome = "committed"
+                elif observed == before:
+                    phase.outcome = "precommit"
+            except BaseException as reconciliation:
+                secondary_error(replacement, "State reconciliation failed", reconciliation)
+            raise
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
-        if os.path.exists(filename):
-            os.unlink(filename)
+        try:
+            if os.path.exists(filename):
+                os.unlink(filename)
+        except BaseException as cleanup:
+            if primary is None:
+                cleanup.add_note("Temporary-state cleanup failed")
+                raise
+            secondary_error(primary, "Temporary-state cleanup failed", cleanup)
 
 
 def backup_local_data(repo: Path, old_tag: str, new_tag: str) -> Path:
@@ -243,11 +333,11 @@ def backup_local_data(repo: Path, old_tag: str, new_tag: str) -> Path:
 def activate(repo: Path, tag: str) -> None:
     # Do not even create the ignored operation directory for a dirty checkout.
     check_clean(repo)
-    with operation_guard(repo):
-        _activate_locked(repo, tag)
+    with selection_operation(repo) as phase:
+        _activate_locked(repo, tag, phase)
 
 
-def _activate_locked(repo: Path, tag: str) -> None:
+def _activate_locked(repo: Path, tag: str, phase: SelectionPhase) -> None:
     validate_checkout(repo)
     check_clean(repo)
     control, state_file = paths(repo)
@@ -255,7 +345,8 @@ def _activate_locked(repo: Path, tag: str) -> None:
     current_dir = verify_record(repo, state["current"]) if state["current"] else None
     candidate = validate_tag(repo, tag, fetch=True)
     if state["current"] == candidate:
-        print("Already active:", tag, candidate["sha"])
+        phase.outcome = "already-selected"
+        print("Already active:", tag, candidate["sha"], flush=True)
         return
     version_dir = control / "versions" / f"{tag}--{candidate['sha'][:12]}"
     if version_dir.is_symlink():
@@ -276,32 +367,36 @@ def _activate_locked(repo: Path, tag: str) -> None:
     snapshot = backup_local_data(repo,
                                  state["current"]["tag"] if state["current"] else "initial",
                                  tag)
-    atomic_state(state_file, {"current": candidate, "previous": state["current"]})
-    print("ACTIVE", tag, candidate["sha"], "backup:", snapshot)
-    print("Previous application worktree retained:", current_dir or "none")
+    atomic_state(state_file, {"current": candidate, "previous": state["current"]},
+                 before=state, phase=phase)
+    print("ACTIVE", tag, candidate["sha"], "backup:", snapshot, flush=True)
+    print("Previous application worktree retained:", current_dir or "none", flush=True)
 
 
 def rollback(repo: Path) -> None:
-    with operation_guard(repo):
-        _rollback_locked(repo)
+    with selection_operation(repo) as phase:
+        _rollback_locked(repo, phase)
 
 
-def _rollback_locked(repo: Path) -> None:
+def _rollback_locked(repo: Path, phase: SelectionPhase) -> None:
     validate_checkout(repo)
     check_clean(repo)
     _, state_file = paths(repo)
     state = read_state(state_file)
     if not state["previous"] or not state["current"]:
-        raise ReleaseError("No previous installed version to restore")
+        raise ReleaseError("No previous installed version to restore; inspect status; "
+                           "a completed rollback cannot be inferred or repeated")
     verify_record(repo, state["current"])
     previous = verify_record(repo, state["previous"])
     if not (previous / ".venv").is_dir():
         raise ReleaseError("Previous locked environment missing; rollback not activated")
     command(["uv", "run", "--no-sync", "--locked", "python", "-c",
              "import app.main"], cwd=previous, capture=False)
-    atomic_state(state_file, {"current": state["previous"], "previous": None})
-    print("ROLLED BACK", state["previous"]["tag"], state["previous"]["sha"])
-    print("Database restoration is NOT automatic; inspect pre-activation backup if needed")
+    atomic_state(state_file, {"current": state["previous"], "previous": None},
+                 before=state, phase=phase)
+    print("ROLLED BACK", state["previous"]["tag"], state["previous"]["sha"], flush=True)
+    print("Database restoration is NOT automatic; inspect pre-activation backup if needed",
+          flush=True)
 
 
 def status(repo: Path) -> None:
@@ -331,7 +426,7 @@ def _start_locked(repo: Path) -> None:
     result = subprocess.run(["uv", "run", "--no-sync", "--locked", "python", "-m", "app.main"],
                             cwd=target, check=False)
     if result.returncode:
-        raise ReleaseError(f"Application returned nonzero exit status {result.returncode}")
+        raise ApplicationExitError(result.returncode)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -350,9 +445,26 @@ def main(argv: list[str] | None = None) -> int:
             if args.version is not None:
                 raise ReleaseError("Unexpected version argument")
             {"rollback": rollback, "status": status, "start": start}[args.operation](repo)
-    except (ReleaseError, RuntimeError, OSError, sqlite3.Error) as exc:
-        print(f"PERSONAL RELEASE FAILED: {exc}", file=sys.stderr)
-        return 1
+    except (Exception, KeyboardInterrupt) as exc:
+        if isinstance(exc, SelectionOutcomeError):
+            code = exc.exit_code
+            message = f"PERSONAL RELEASE {exc}"
+        else:
+            code = exc.returncode if isinstance(exc, ApplicationExitError) else 1
+            message = f"PERSONAL RELEASE FAILED: {exc}"
+            if args.operation in {"activate", "rollback"}:
+                message += "; no selection committed by this invocation; inspect status before retry"
+        details = "\n".join([message, *getattr(exc, "__notes__", ())])
+        # Diagnostics are best effort, independent of the selection outcome.
+        # A broken stderr must not erase the exit classification.
+        try:
+            print(details, file=sys.stderr, flush=True)
+        except (OSError, ValueError, KeyboardInterrupt):
+            try:
+                print(details, file=sys.stdout, flush=True)
+            except (OSError, ValueError, KeyboardInterrupt):
+                pass
+        return code
     return 0
 
 

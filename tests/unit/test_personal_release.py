@@ -454,3 +454,189 @@ def test_candidate_version_selection_rejects_incompatible_python_pin(tmp_path: P
     _candidate_metadata(tmp_path, "0.1.1", python_pin="3.10")
     with pytest.raises(RuntimeError, match="does not satisfy requires-python"):
         select_candidate_identity(tmp_path)
+
+
+# MATRIX-19: independent persisted-state predicates, not classifier self-tests.
+@pytest.mark.parametrize("operation", ["activate", "rollback"])
+@pytest.mark.parametrize("fault", [
+    "precommit", "replace", "output", "lock", "dual", "temp",
+    "interrupt-before", "interrupt-after", "interrupt-output", "interrupt-lock",
+    "indeterminate",
+])
+def test_matrix19_selection_lifecycle(checkout: Path, fake_uv, monkeypatch, capsys,
+                                      operation: str, fault: str) -> None:
+    import builtins
+    import os
+
+    events, _ = fake_uv
+    release.activate(checkout, "v1.0.0")
+    if operation == "rollback":
+        release.activate(checkout, "v1.1.0")
+    before = _state(checkout)
+    target = "v1.1.0" if operation == "activate" else "v1.0.0"
+    expected = {"current": {"tag": target, "version": target[1:], "python": "3.11",
+                            "sha": _git(checkout, "rev-parse", f"{target}^{{commit}}")},
+                "previous": before["current"] if operation == "activate" else None}
+    argv = ["--repo", str(checkout), operation]
+    if operation == "activate":
+        argv.append(target)
+    control = checkout / ".matrix-personal"
+    marker = control / ".operation-lock"
+    state_path = control / "state.json"
+    reached: list[str] = []
+    original_command = release.command
+    original_replace = os.replace
+    original_rmdir = Path.rmdir
+    original_unlink = os.unlink
+    original_read = release.read_state
+
+    def command(args, *, cwd, capture=True):
+        if args[0] == "uv" and fault in {"precommit", "dual"}:
+            reached.append("primary")
+            raise release.ReleaseError("injected primary")
+        return original_command(args, cwd=cwd, capture=capture)
+
+    def replace(src, dst, *args, **kwargs):
+        if Path(dst) == state_path:
+            if fault in {"replace", "temp", "interrupt-before", "indeterminate"}:
+                reached.append("replace")
+                if fault in {"interrupt-before", "indeterminate"}:
+                    raise KeyboardInterrupt("injected replacement interruption")
+                raise OSError("injected replacement")
+            if fault == "interrupt-after":
+                original_replace(src, dst, *args, **kwargs)
+                reached.append("replace")
+                raise KeyboardInterrupt("injected after replacement")
+        return original_replace(src, dst, *args, **kwargs)
+
+    def output(*args, **kwargs):
+        if args and args[0] in {"ACTIVE", "ROLLED BACK"} and fault in {
+            "output", "interrupt-output",
+        }:
+            reached.append("output")
+            if fault == "interrupt-output":
+                raise KeyboardInterrupt("injected output interruption")
+            raise OSError("injected output")
+        return builtins.print(*args, **kwargs)
+
+    def rmdir(path):
+        if path == marker and fault in {"lock", "dual", "interrupt-lock"}:
+            reached.append("lock")
+            if fault == "interrupt-lock":
+                raise KeyboardInterrupt("injected lock interruption")
+            raise OSError("injected lock")
+        return original_rmdir(path)
+
+    def unlink(path, *args, **kwargs):
+        if fault == "temp" and Path(path).parent == control and str(path).endswith(".tmp"):
+            reached.append("temp")
+            raise OSError("injected temp cleanup")
+        return original_unlink(path, *args, **kwargs)
+
+    def read(path):
+        if fault == "indeterminate" and "replace" in reached:
+            reached.append("reconcile")
+            raise OSError("injected reconciliation failure")
+        return original_read(path)
+
+    capsys.readouterr()
+    with monkeypatch.context() as m:
+        m.setattr(release, "command", command)
+        m.setattr(os, "replace", replace)
+        m.setattr(Path, "rmdir", rmdir)
+        m.setattr(os, "unlink", unlink)
+        m.setattr(release, "read_state", read)
+        m.setattr(release, "print", output, raising=False)
+        code = release.main(argv)
+    captured = capsys.readouterr()
+    committed = fault in {"output", "lock", "interrupt-after", "interrupt-output", "interrupt-lock"}
+    expected_reach = {
+        "precommit": ["primary"], "replace": ["replace"], "output": ["output"],
+        "lock": ["lock"], "dual": ["primary", "lock"], "temp": ["replace", "temp"],
+        "interrupt-before": ["replace"], "interrupt-after": ["replace"],
+        "interrupt-output": ["output"], "interrupt-lock": ["lock"],
+        "indeterminate": ["replace", "reconcile"],
+    }[fault]
+    assert reached == expected_reach
+    after = _state(checkout)
+    assert after == (expected if committed else before)
+    assert code == (3 if fault == "indeterminate" else 2 if committed else 1)
+    if committed:
+        assert "COMMITTED DEGRADED" in captured.err
+    elif fault == "indeterminate":
+        assert "INDETERMINATE" in captured.err
+        assert "reconciliation failure" in captured.err
+    else:
+        assert "PERSONAL RELEASE FAILED" in captured.err
+    if fault == "dual":
+        assert "injected primary" in captured.err and "injected lock" in captured.err
+    if fault == "temp":
+        assert "injected replacement" in captured.err and "injected temp cleanup" in captured.err
+        assert len(list(control.glob(".state-*.tmp"))) == 1
+    locked = fault in {"lock", "dual", "interrupt-lock", "indeterminate"}
+    assert marker.is_dir() == locked
+    backups = sorted(p.name for p in (control / "backups").iterdir())
+    assert all((control / "backups" / name / "README.txt").is_file() for name in backups)
+    if locked:
+        assert release.main(argv) == 1
+        assert marker.is_dir() and _state(checkout) == after
+        # Fixture-only legitimate recovery after the operation has ended and
+        # authoritative state is independently readable.
+        marker.rmdir()
+    n_events = len(events)
+    retry = release.main(argv)
+    assert _state(checkout) == expected
+    if committed:
+        assert retry == (0 if operation == "activate" else 1)
+        assert len(events) == n_events
+        assert sorted(p.name for p in (control / "backups").iterdir()) == backups
+    else:
+        assert retry == 0
+    with sqlite3.connect(Path.home() / ".smart_alloc" / "years" /
+                         "smart_alloc_1405.sqlite") as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("SELECT value FROM personal").fetchone()[0] == "synthetic-kept"
+    print("MATRIX19", operation, fault, "before", before, "after", after,
+          "exit", code, "reached", reached, "lock", locked, "backups", len(backups),
+          "retry", retry, "diagnostics", captured.err)
+
+
+@pytest.mark.parametrize("app_exit", [0, 17])
+@pytest.mark.parametrize("cleanup_fault", [False, True])
+def test_matrix19_start_preserves_app_status(checkout: Path, fake_uv, monkeypatch,
+                                             capsys, app_exit: int, cleanup_fault: bool) -> None:
+    release.activate(checkout, "v1.0.0")
+    before = _state(checkout)
+    marker = checkout / ".matrix-personal" / ".operation-lock"
+    original_run = subprocess.run
+    original_rmdir = Path.rmdir
+    reached: list[str] = []
+
+    def run(args, *a, **kw):
+        if args[0] == "uv" and "-m" in args:
+            assert marker.is_dir()
+            reached.append("app")
+            # Real child exit, with a synthetic application instead of Qt.
+            return original_run([sys.executable, "-c", f"raise SystemExit({app_exit})"],
+                                cwd=kw["cwd"], check=False)
+        return original_run(args, *a, **kw)
+
+    def rmdir(path):
+        if path == marker and cleanup_fault:
+            reached.append("cleanup")
+            raise OSError("injected start cleanup")
+        return original_rmdir(path)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(Path, "rmdir", rmdir)
+    capsys.readouterr()
+    code = release.main(["--repo", str(checkout), "start"])
+    err = capsys.readouterr().err
+    assert reached == (["app", "cleanup"] if cleanup_fault else ["app"])
+    assert code == (app_exit or int(cleanup_fault))
+    assert _state(checkout) == before
+    assert marker.is_dir() == cleanup_fault
+    if app_exit:
+        assert f"Application returned nonzero exit status {app_exit}" in err
+    if cleanup_fault:
+        assert "injected start cleanup" in err
