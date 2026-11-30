@@ -640,3 +640,95 @@ def test_matrix19_start_preserves_app_status(checkout: Path, fake_uv, monkeypatc
         assert f"Application returned nonzero exit status {app_exit}" in err
     if cleanup_fault:
         assert "injected start cleanup" in err
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Actual Windows CMD process boundary")
+def test_matrix19_windows_wrapper_degraded_and_indeterminate(checkout: Path, tmp_path: Path) -> None:
+    """Run the existing CMD wrapper, actual uv, and narrow child-only fault injection."""
+    import os
+
+    root = Path(__file__).resolve().parents[2]
+    release.activate(checkout, "v1.0.0")
+    initial = _state(checkout)["current"]
+    release.activate(checkout, "v1.1.0")
+    before = _state(checkout)
+    control = checkout / ".matrix-personal"
+    marker = control / ".operation-lock"
+    observer = tmp_path / "matrix19_observer"
+    observer.mkdir()
+    reached = tmp_path / "matrix19_reached.txt"
+    # This test-only Python startup observer touches only the synthetic state
+    # path and the exact postcommit output. It is never shipped in the controller.
+    (observer / "sitecustomize.py").write_text(
+        """
+import builtins
+import os
+from pathlib import Path
+
+mode = os.environ.get("MATRIX19_FAULT")
+state = Path(os.environ["MATRIX19_STATE"])
+witness = Path(os.environ["MATRIX19_REACHED"])
+original_print = builtins.print
+original_replace = os.replace
+original_read = Path.read_text
+attempted = False
+
+def print_fault(*args, **kwargs):
+    if mode == "output" and args and args[0] == "ROLLED BACK":
+        witness.write_text("output", encoding="utf-8")
+        raise OSError("matrix19 child output failure")
+    return original_print(*args, **kwargs)
+
+def replace_fault(src, dst, *args, **kwargs):
+    global attempted
+    if mode == "unknown" and Path(dst) == state:
+        attempted = True
+        witness.write_text("replace", encoding="utf-8")
+        raise KeyboardInterrupt("matrix19 child interruption")
+    return original_replace(src, dst, *args, **kwargs)
+
+def read_fault(path, *args, **kwargs):
+    if attempted and path == state:
+        witness.write_text("replace,reconcile", encoding="utf-8")
+        raise OSError("matrix19 child reconciliation failure")
+    return original_read(path, *args, **kwargs)
+
+builtins.print = print_fault
+os.replace = replace_fault
+Path.read_text = read_fault
+""",
+        encoding="utf-8",
+    )
+    env = os.environ.copy() | {
+        "PYTHONPATH": str(observer),
+        "MATRIX19_STATE": str(control / "state.json"),
+        "MATRIX19_REACHED": str(reached),
+    }
+
+    def invoke(*args: str, fault: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["cmd.exe", "/d", "/c", "call", "Matrix-Personal.cmd",
+                               "--repo", str(checkout), *args], cwd=root,
+                              env=env | {"MATRIX19_FAULT": fault},
+                              text=True, capture_output=True, check=False)
+
+    unknown = invoke("rollback", fault="unknown")
+    assert reached.read_text(encoding="utf-8") == "replace,reconcile"
+    assert unknown.returncode == 3 and "INDETERMINATE" in unknown.stderr
+    assert _state(checkout) == before and marker.is_dir()
+    blocked = invoke("rollback")
+    assert blocked.returncode == 1 and marker.is_dir() and _state(checkout) == before
+    # Synthetic fixture: prior process ended and the state has been reconciled.
+    marker.rmdir()
+    degraded = invoke("rollback", fault="output")
+    assert reached.read_text(encoding="utf-8") == "output"
+    assert degraded.returncode == 2 and "COMMITTED DEGRADED" in degraded.stderr
+    assert _state(checkout) == {"current": initial, "previous": None}
+    assert not marker.exists()
+    retry = invoke("rollback")
+    assert retry.returncode == 1 and "No previous installed version" in retry.stderr
+    assert _state(checkout) == {"current": initial, "previous": None}
+    status = invoke("status")
+    assert status.returncode == 0 and json.loads(status.stdout) == _state(checkout)
+    print("MATRIX19 Windows CMD exit evidence", unknown.returncode, blocked.returncode,
+          degraded.returncode, retry.returncode, status.returncode,
+          unknown.stderr, degraded.stderr, retry.stderr)

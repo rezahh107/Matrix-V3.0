@@ -384,8 +384,9 @@ def _rollback_locked(repo: Path, phase: SelectionPhase) -> None:
     _, state_file = paths(repo)
     state = read_state(state_file)
     if not state["previous"] or not state["current"]:
-        raise ReleaseError("No previous installed version to restore; inspect status; "
-                           "a completed rollback cannot be inferred or repeated")
+        error = ReleaseError("No previous installed version to restore")
+        error.add_note("Inspect status; a completed rollback cannot be inferred or repeated")
+        raise error
     verify_record(repo, state["current"])
     previous = verify_record(repo, state["previous"])
     if not (previous / ".venv").is_dir():
@@ -453,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
             code = exc.returncode if isinstance(exc, ApplicationExitError) else 1
             message = f"PERSONAL RELEASE FAILED: {exc}"
             if args.operation in {"activate", "rollback"}:
-                message += "; no selection committed by this invocation; inspect status before retry"
+                exc.add_note("No selection committed by this invocation; inspect status before retry")
         details = "\n".join([message, *getattr(exc, "__notes__", ())])
         # Diagnostics are best effort, independent of the selection outcome.
         # A broken stderr must not erase the exit classification.
