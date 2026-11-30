@@ -16,7 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -461,10 +461,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             print(details, file=sys.stderr, flush=True)
         except (OSError, ValueError, KeyboardInterrupt):
-            try:
+            with suppress(OSError, ValueError, KeyboardInterrupt):
                 print(details, file=sys.stdout, flush=True)
-            except (OSError, ValueError, KeyboardInterrupt):
-                pass
         return code
     return 0
 
